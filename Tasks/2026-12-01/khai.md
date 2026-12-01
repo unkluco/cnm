@@ -1,6 +1,7 @@
 # Khải — API hồ sơ người chơi trong Docker và Adafruit IO
 
 - **Ngày giao việc** 01/12/2026
+- **Hạn bàn giao** 22:00 ngày 02/12/2026 (giờ Việt Nam, UTC+7)
 - **Nhánh thực hiện** `feature/player-profile-cloud`
 - **PR bàn giao** `feature/player-profile-cloud` → `develop`
 
