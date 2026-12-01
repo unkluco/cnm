@@ -1,0 +1,381 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+
+from app.adafruit import AdafruitError, AdafruitIOClient
+from app.config import Settings, get_settings
+from app.database import DuplicateUsernameError, PlayerDatabase, PlayerRecord
+from app.logging_utils import configure_logging
+from app.rate_limit import LoginRateLimiter
+from app.schemas import (
+    ErrorDetail,
+    ErrorResponse,
+    HealthResponse,
+    LoginRequest,
+    LoginResponse,
+    PlayerIdentity,
+    PlayerProfileResponse,
+    PlayerStats,
+    RegisterRequest,
+    RegisterResponse,
+    SCHEMA_VERSION,
+    UpdateStatsRequest,
+)
+from app.security import (
+    TokenVerificationError,
+    create_access_token,
+    decode_access_token,
+    generate_player_id,
+    hash_password,
+    verify_password,
+)
+
+
+APP_VERSION = "1.0.0"
+
+
+class AppStateContainer:
+    """Chứa các dependency dùng chung trong vòng đời ứng dụng."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: PlayerDatabase,
+        adafruit: AdafruitIOClient,
+        rate_limiter: LoginRateLimiter,
+        logger,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.adafruit = adafruit
+        self.rate_limiter = rate_limiter
+        self.logger = logger
+
+
+def _raise_api_error(
+    status_code: int,
+    code: str,
+    message: str,
+    retryable: bool = False,
+    headers: Optional[dict[str, str]] = None,
+) -> None:
+    raise HTTPException(
+        status_code=status_code,
+        detail={"code": code, "message": message, "retryable": retryable},
+        headers=headers,
+    )
+
+
+def create_app(
+    custom_settings: Optional[Settings] = None,
+    custom_adafruit: Optional[AdafruitIOClient] = None,
+    custom_rate_limiter: Optional[LoginRateLimiter] = None,
+) -> FastAPI:
+    """Khởi tạo ứng dụng FastAPI (hỗ trợ inject cấu hình/transport khi test)."""
+    settings = custom_settings or get_settings()
+    logger = configure_logging(
+        settings.log_level,
+        extra_secrets=[settings.adafruit_io_key, settings.jwt_secret],
+    )
+    db = PlayerDatabase(settings.sqlite_db_path)
+    db.init_db()
+
+    adafruit = custom_adafruit or AdafruitIOClient(
+        username=settings.adafruit_io_username,
+        api_key=settings.adafruit_io_key,
+        base_url=settings.adafruit_io_base_url,
+        timeout_seconds=settings.adafruit_io_timeout_seconds,
+        configured=settings.adafruit_configured,
+    )
+    rate_limiter = custom_rate_limiter or LoginRateLimiter(
+        max_attempts=settings.login_rate_limit_max_attempts,
+        window_seconds=settings.login_rate_limit_window_seconds,
+    )
+
+    state = AppStateContainer(
+        settings=settings,
+        db=db,
+        adafruit=adafruit,
+        rate_limiter=rate_limiter,
+        logger=logger,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        db.init_db()
+        logger.info("Player Profile API started (adafruitConfigured=%s)", adafruit.is_configured)
+        try:
+            yield
+        finally:
+            await adafruit.close()
+            logger.info("Player Profile API stopped")
+
+    app = FastAPI(
+        title="Light Souls Player Profile Cloud API",
+        description="API đăng ký, đăng nhập và đồng bộ hồ sơ thống kê người chơi với Docker SQLite + Adafruit IO.",
+        version=APP_VERSION,
+        lifespan=lifespan,
+    )
+    app.state.container = state
+
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(_: Request, exc: HTTPException) -> JSONResponse:
+        if isinstance(exc.detail, dict) and "code" in exc.detail:
+            detail_obj = ErrorDetail(
+                code=str(exc.detail["code"]),
+                message=str(exc.detail.get("message", "Request failed.")),
+                retryable=bool(exc.detail.get("retryable", False)),
+            )
+        else:
+            detail_obj = ErrorDetail(
+                code=f"HTTP_{exc.status_code}",
+                message=str(exc.detail),
+                retryable=False,
+            )
+
+        body = ErrorResponse(detail=detail_obj.message, error=detail_obj).model_dump()
+        return JSONResponse(status_code=exc.status_code, content=body, headers=exc.headers)
+
+    @app.exception_handler(AdafruitError)
+    async def adafruit_error_handler(_: Request, exc: AdafruitError) -> JSONResponse:
+        logger.warning("Adafruit IO error code=%s status=%s retryable=%s", exc.code, exc.status_code, exc.retryable)
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+        body = ErrorResponse(
+            detail=exc.message,
+            error=ErrorDetail(code=exc.code, message=exc.message, retryable=exc.retryable),
+        ).model_dump()
+        return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
+
+    def get_container() -> AppStateContainer:
+        return app.state.container
+
+    def get_current_player(
+        authorization: Optional[str] = Header(default=None),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerRecord:
+        if not authorization or not authorization.startswith("Bearer "):
+            _raise_api_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "MISSING_BEARER_TOKEN",
+                "Missing or malformed Authorization Bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        token = authorization[len("Bearer ") :].strip()
+        if not token:
+            _raise_api_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "MISSING_BEARER_TOKEN",
+                "Missing or malformed Authorization Bearer token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        try:
+            payload = decode_access_token(token, container.settings.jwt_secret)
+        except TokenVerificationError as exc:
+            _raise_api_error(
+                status.HTTP_401_UNAUTHORIZED,
+                exc.code,
+                exc.message,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        player = container.db.get_player_by_id(payload.player_id)
+        if player is None:
+            _raise_api_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "PLAYER_NOT_FOUND",
+                "Authenticated player account no longer exists.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return player
+
+    @app.get("/health", response_model=HealthResponse, tags=["System"])
+    async def health(container: AppStateContainer = Depends(get_container)) -> HealthResponse:
+        return HealthResponse(
+            status="ok",
+            service="light-souls-player-profile-api",
+            version=APP_VERSION,
+            adafruitConfigured=container.adafruit.is_configured,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        )
+
+    @app.post(
+        "/auth/register",
+        response_model=RegisterResponse,
+        status_code=status.HTTP_201_CREATED,
+        tags=["Auth"],
+    )
+    async def register(
+        request_body: RegisterRequest,
+        container: AppStateContainer = Depends(get_container),
+    ) -> RegisterResponse:
+        player_id = generate_player_id()
+        feed_key = f"{container.settings.adafruit_io_feed_prefix.strip()}{player_id}"
+        password_hash = hash_password(request_body.password)
+
+        try:
+            record = container.db.create_player(
+                player_id=player_id,
+                username=request_body.username,
+                display_name=request_body.displayName,
+                password_hash=password_hash,
+                feed_key=feed_key,
+            )
+        except DuplicateUsernameError:
+            container.logger.info("Register rejected: duplicate username")
+            _raise_api_error(
+                status.HTTP_409_CONFLICT,
+                "USERNAME_TAKEN",
+                "Username is already taken.",
+            )
+
+        # Tạo sẵn feed riêng tư trên Adafruit IO nếu dịch vụ đã cấu hình; nếu tạm gián đoạn sẽ tự tạo ở lần đọc/ghi đầu
+        if container.adafruit.is_configured:
+            try:
+                await container.adafruit.ensure_private_feed(record.feed_key, record.display_name)
+            except AdafruitError as exc:
+                container.logger.warning(
+                    "Deferred private feed creation for playerId=%s due to upstream error code=%s",
+                    record.player_id,
+                    exc.code,
+                )
+
+        container.logger.info("Registered player playerId=%s", record.player_id)
+        return RegisterResponse(
+            playerId=record.player_id,
+            username=record.username,
+            displayName=record.display_name,
+            feedKey=record.feed_key,
+        )
+
+    @app.post("/auth/login", response_model=LoginResponse, tags=["Auth"])
+    async def login(
+        request: Request,
+        request_body: LoginRequest,
+        container: AppStateContainer = Depends(get_container),
+    ) -> LoginResponse:
+        client_host = request.client.host if request.client else "unknown"
+        normalized_username = request_body.username.strip().lower()
+        ip_key = f"ip:{client_host}"
+        user_key = f"ip_user:{client_host}:{normalized_username}"
+
+        for key in (ip_key, user_key):
+            allowed, retry_after = container.rate_limiter.check_allowed(key)
+            if not allowed:
+                container.logger.warning("Login rate limited client=%s", client_host)
+                _raise_api_error(
+                    status.HTTP_429_TOO_MANY_REQUESTS,
+                    "TOO_MANY_LOGIN_ATTEMPTS",
+                    "Too many failed login attempts. Please try again later.",
+                    retryable=True,
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+        player = container.db.get_player_by_username(request_body.username)
+        is_valid = player is not None and verify_password(request_body.password, player.password_hash)
+        if not is_valid:
+            container.rate_limiter.record_failure(ip_key)
+            container.rate_limiter.record_failure(user_key)
+            container.logger.info("Login failed for client=%s", client_host)
+            _raise_api_error(
+                status.HTTP_401_UNAUTHORIZED,
+                "INVALID_CREDENTIALS",
+                "Invalid username or password.",
+            )
+
+        container.rate_limiter.reset(ip_key)
+        container.rate_limiter.reset(user_key)
+
+        ttl = container.settings.access_token_ttl_seconds
+        token, expires_at = create_access_token(
+            player_id=player.player_id,
+            username=player.username,
+            ttl_seconds=ttl,
+            secret=container.settings.jwt_secret,
+        )
+
+        container.logger.info("Login succeeded for playerId=%s", player.player_id)
+        return LoginResponse(
+            accessToken=token,
+            tokenType="Bearer",
+            expiresAt=expires_at.isoformat(),
+            expiresInSeconds=ttl,
+            player=PlayerIdentity(
+                playerId=player.player_id,
+                username=player.username,
+                displayName=player.display_name,
+            ),
+        )
+
+    @app.get("/me/profile", response_model=PlayerProfileResponse, tags=["Profile"])
+    async def get_my_profile(
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerProfileResponse:
+        latest = await container.adafruit.get_latest_profile(player.feed_key, player.display_name)
+        if latest is None:
+            return PlayerProfileResponse(
+                schemaVersion=SCHEMA_VERSION,
+                playerId=player.player_id,
+                displayName=player.display_name,
+                stats=PlayerStats(),
+                updatedAt=None,
+            )
+
+        raw_stats = latest.get("stats") or {}
+        stats = PlayerStats(
+            runsCompleted=max(0, int(raw_stats.get("runsCompleted", 0))),
+            dungeonsEntered=max(0, int(raw_stats.get("dungeonsEntered", 0))),
+            combatRoomsCleared=max(0, int(raw_stats.get("combatRoomsCleared", 0))),
+            bossesDefeated=max(0, int(raw_stats.get("bossesDefeated", 0))),
+        )
+        return PlayerProfileResponse(
+            schemaVersion=int(latest.get("schemaVersion", SCHEMA_VERSION)),
+            playerId=player.player_id,
+            displayName=player.display_name,
+            stats=stats,
+            updatedAt=latest.get("updatedAt"),
+        )
+
+    @app.put("/me/stats", response_model=PlayerProfileResponse, tags=["Profile"])
+    async def update_my_stats(
+        request_body: UpdateStatsRequest,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerProfileResponse:
+        # Đọc bản mới nhất từ Adafruit IO để bảo toàn tổng tích lũy đơn điệu (gửi lại cùng dữ liệu -> cùng tổng)
+        latest = await container.adafruit.get_latest_profile(player.feed_key, player.display_name)
+        prev_stats = (latest or {}).get("stats") or {}
+
+        merged_stats = PlayerStats(
+            runsCompleted=max(int(prev_stats.get("runsCompleted", 0)), request_body.runsCompleted),
+            dungeonsEntered=max(int(prev_stats.get("dungeonsEntered", 0)), request_body.dungeonsEntered),
+            combatRoomsCleared=max(int(prev_stats.get("combatRoomsCleared", 0)), request_body.combatRoomsCleared),
+            bossesDefeated=max(int(prev_stats.get("bossesDefeated", 0)), request_body.bossesDefeated),
+        )
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        snapshot = PlayerProfileResponse(
+            schemaVersion=SCHEMA_VERSION,
+            playerId=player.player_id,
+            displayName=player.display_name,
+            stats=merged_stats,
+            updatedAt=now_iso,
+        )
+
+        await container.adafruit.save_profile_snapshot(
+            feed_key=player.feed_key,
+            display_name=player.display_name,
+            snapshot=snapshot.model_dump(),
+        )
+        container.logger.info("Saved profile stats for playerId=%s", player.player_id)
+        return snapshot
+
+    return app
+
+
+app = create_app()
