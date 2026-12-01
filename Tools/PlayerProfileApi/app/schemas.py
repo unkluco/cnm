@@ -1,0 +1,122 @@
+from typing import Optional
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+
+
+SCHEMA_VERSION = 1
+
+
+class RegisterRequest(BaseModel):
+    """Dữ liệu đầu vào khi đăng ký tài khoản người chơi."""
+
+    username: str = Field(..., min_length=3, max_length=32, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(..., min_length=8, max_length=128)
+    displayName: str = Field(..., min_length=1, max_length=40)
+
+    @field_validator("username")
+    @classmethod
+    def normalize_username(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("displayName")
+    @classmethod
+    def validate_display_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("displayName must not be blank.")
+        return cleaned
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("password must not be blank.")
+        return value
+
+
+class RegisterResponse(BaseModel):
+    """Kết quả trả về khi đăng ký thành công."""
+
+    playerId: str
+    username: str
+    displayName: str
+    feedKey: str
+
+
+class LoginRequest(BaseModel):
+    """Dữ liệu đầu vào khi đăng nhập."""
+
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class PlayerIdentity(BaseModel):
+    """Thông tin định danh cơ bản của người chơi."""
+
+    playerId: str
+    username: str
+    displayName: str
+
+
+class LoginResponse(BaseModel):
+    """Kết quả trả về khi đăng nhập thành công."""
+
+    accessToken: str
+    tokenType: str = "Bearer"
+    expiresAt: str
+    expiresInSeconds: int
+    player: PlayerIdentity
+
+
+class PlayerStats(BaseModel):
+    """Các chỉ số thống kê tích lũy của người chơi."""
+
+    runsCompleted: StrictInt = Field(default=0, ge=0)
+    dungeonsEntered: StrictInt = Field(default=0, ge=0)
+    combatRoomsCleared: StrictInt = Field(default=0, ge=0)
+    bossesDefeated: StrictInt = Field(default=0, ge=0)
+
+
+class UpdateStatsRequest(BaseModel):
+    """Payload lưu thống kê tích lũy gửi từ Unity. Bỏ qua mọi playerId giả mạo nếu có."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    runsCompleted: StrictInt = Field(..., ge=0)
+    dungeonsEntered: StrictInt = Field(..., ge=0)
+    combatRoomsCleared: StrictInt = Field(..., ge=0)
+    bossesDefeated: StrictInt = Field(..., ge=0)
+
+
+class PlayerProfileResponse(BaseModel):
+    """Hồ sơ thống kê chuẩn lưu trên Adafruit IO và trả về cho Unity."""
+
+    schemaVersion: int = SCHEMA_VERSION
+    playerId: str
+    displayName: str
+    stats: PlayerStats
+    updatedAt: Optional[str] = None
+
+
+class HealthResponse(BaseModel):
+    """Trạng thái sức khỏe dịch vụ API."""
+
+    status: str
+    service: str
+    version: str
+    adafruitConfigured: bool
+    timestamp: str
+
+
+class ErrorDetail(BaseModel):
+    """Chi tiết lỗi chuẩn hóa giúp Unity đọc mã lỗi và cờ retryable dễ dàng."""
+
+    code: str
+    message: str
+    retryable: bool = False
+
+
+class ErrorResponse(BaseModel):
+    """Cấu trúc lỗi JSON thống nhất."""
+
+    detail: str
+    error: ErrorDetail

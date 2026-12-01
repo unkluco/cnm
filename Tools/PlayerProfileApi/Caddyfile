@@ -1,0 +1,9 @@
+{
+    admin off
+    local_certs
+}
+
+https://{$TLS_SITE:localhost}:8443, https://127.0.0.1:8443 {
+    tls internal
+    reverse_proxy api:8000
+}
