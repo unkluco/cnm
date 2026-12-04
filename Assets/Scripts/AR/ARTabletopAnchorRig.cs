@@ -47,6 +47,7 @@ namespace LightSouls.AR
 
         private readonly List<ARRaycastHit> raycastHits = new List<ARRaycastHit>();
         private ARAnchor activeAnchor;
+        private Pose lastARCoreSessionPose = Pose.identity;
         private Pose fallbackOriginPose = Pose.identity;
         private float activeArenaDiameter = 28f;
         private float nextPlanePollTime;
@@ -65,6 +66,7 @@ namespace LightSouls.AR
 
         public ARTrackingMode Mode { get; private set; } = ARTrackingMode.Initializing;
         public bool IsPlaced { get; private set; }
+        public bool HasActiveAnchor => activeAnchor != null;
         public Vector2 LargestPlaneSize { get; private set; } = new Vector2(0.85f, 0.85f);
         public int DetectedPlaneCount { get; private set; }
         public float UserScaleMultiplier { get; private set; } = 1f;
@@ -377,22 +379,9 @@ namespace LightSouls.AR
             Vector2 planeSize = hitPlane != null ? hitPlane.size : LargestPlaneSize;
             if (planeSize.x < 0.2f || planeSize.y < 0.2f) planeSize = LargestPlaneSize;
 
-            if (activeAnchor != null)
-            {
-                Destroy(activeAnchor.gameObject);
-                activeAnchor = null;
-            }
-
-            if (anchorManager != null && hitPlane != null)
-            {
-                activeAnchor = anchorManager.AttachAnchor(hitPlane, hit.pose);
-            }
-
-            Pose sessionPose = GetSessionPoseFromWorld(hit.pose);
-            if (activeAnchor != null)
-            {
-                sessionPose = new Pose(activeAnchor.transform.localPosition, activeAnchor.transform.localRotation);
-            }
+            Pose sessionPose = hitPlane != null
+                ? TryAttachAnchorToPlane(hitPlane, hit.pose)
+                : LogAndConvertUnanchoredPose(hit.pose, "hitPlane == null");
 
             FinalizePlacement(sessionPose, planeSize);
             return true;
@@ -419,10 +408,7 @@ namespace LightSouls.AR
                     if (bestPlane != null)
                     {
                         Pose worldPose = new Pose(bestPlane.center, bestPlane.transform.rotation);
-                        if (anchorManager != null) activeAnchor = anchorManager.AttachAnchor(bestPlane, worldPose);
-                        Pose sessionPose = activeAnchor != null
-                            ? new Pose(activeAnchor.transform.localPosition, activeAnchor.transform.localRotation)
-                            : GetSessionPoseFromWorld(worldPose);
+                        Pose sessionPose = TryAttachAnchorToPlane(bestPlane, worldPose);
                         FinalizePlacement(sessionPose, bestPlane.size);
                         return true;
                     }
@@ -437,6 +423,53 @@ namespace LightSouls.AR
             return true;
         }
 
+        private Pose TryAttachAnchorToPlane(ARPlane plane, Pose worldPose)
+        {
+            ClearActiveAnchor();
+
+            if (anchorManager != null && plane != null)
+            {
+                activeAnchor = anchorManager.AttachAnchor(plane, worldPose);
+            }
+
+            ARSessionState sessionState = ARSession.state;
+            if (activeAnchor != null)
+            {
+                Debug.Log($"[ARTabletopAnchorRig] Đặt đấu trường thành công | Session={sessionState} | activeAnchor != null (id={activeAnchor.trackableId}, plane={plane.trackableId})", this);
+                return new Pose(activeAnchor.transform.localPosition, activeAnchor.transform.localRotation);
+            }
+
+            Debug.LogWarning($"[ARTabletopAnchorRig] AttachAnchor trả về null | Session={sessionState} | activeAnchor == null (plane={(plane != null ? plane.trackableId.ToString() : "null")}, anchorManager={(anchorManager != null ? "ok" : "null")})", this);
+            return GetSessionPoseFromWorld(worldPose);
+        }
+
+        private Pose LogAndConvertUnanchoredPose(Pose worldPose, string reason)
+        {
+            ClearActiveAnchor();
+            Debug.LogWarning($"[ARTabletopAnchorRig] Không có ARPlane để neo ({reason}) | Session={ARSession.state} | activeAnchor == null", this);
+            return GetSessionPoseFromWorld(worldPose);
+        }
+
+        private void ClearActiveAnchor()
+        {
+            if (activeAnchor != null)
+            {
+                Destroy(activeAnchor.gameObject);
+                activeAnchor = null;
+            }
+        }
+
+        private Pose GetCurrentActivePose()
+        {
+            if (Mode == ARTrackingMode.ARCore)
+            {
+                return activeAnchor != null
+                    ? new Pose(activeAnchor.transform.localPosition, activeAnchor.transform.localRotation)
+                    : lastARCoreSessionPose;
+            }
+            return fallbackOriginPose;
+        }
+
         private Pose GetSessionPoseFromWorld(Pose worldPose)
         {
             if (xrOrigin == null || xrOrigin.TrackablesParent == null) return worldPose;
@@ -448,15 +481,14 @@ namespace LightSouls.AR
 
         private void FinalizePlacement(Pose sessionPose, Vector2 planeSize)
         {
+            if (Mode == ARTrackingMode.ARCore) lastARCoreSessionPose = sessionPose;
             LargestPlaneSize = planeSize;
             IsPlaced = true;
             SetPlanesVisible(false);
             ApplyScaleAndPose(sessionPose);
 
             ARArenaTier tier = ARTabletopMath.SelectArenaTier(planeSize);
-            StatusSummary = Mode == ARTrackingMode.ARCore
-                ? $"ARCore đã neo ({planeSize.x:0.00}m×{planeSize.y:0.00}m) · Scale {CurrentOriginScale:0.0}x"
-                : $"Camera + Gyro Fallback · Scale {CurrentOriginScale:0.0}x";
+            StatusSummary = ARTabletopMath.FormatPlacementStatus(Mode == ARTrackingMode.ARCore, HasActiveAnchor, planeSize, CurrentOriginScale);
 
             OnArenaPlaced?.Invoke(planeSize, tier);
         }
@@ -466,10 +498,7 @@ namespace LightSouls.AR
             activeArenaDiameter = Mathf.Max(8f, diameter);
             if (IsPlaced)
             {
-                Pose pose = Mode == ARTrackingMode.ARCore && activeAnchor != null
-                    ? new Pose(activeAnchor.transform.localPosition, activeAnchor.transform.localRotation)
-                    : fallbackOriginPose;
-                ApplyScaleAndPose(pose);
+                ApplyScaleAndPose(GetCurrentActivePose());
             }
         }
 
@@ -480,20 +509,14 @@ namespace LightSouls.AR
             UserScaleMultiplier = Mathf.Clamp(multiplier, ARTabletopMath.MinUserScaleMultiplier, ARTabletopMath.MaxUserScaleMultiplier);
             if (!IsPlaced) return;
 
-            Pose pose = Mode == ARTrackingMode.ARCore && activeAnchor != null
-                ? new Pose(activeAnchor.transform.localPosition, activeAnchor.transform.localRotation)
-                : fallbackOriginPose;
-            ApplyScaleAndPose(pose);
+            ApplyScaleAndPose(GetCurrentActivePose());
         }
 
         public void Reanchor()
         {
             IsPlaced = false;
-            if (activeAnchor != null)
-            {
-                Destroy(activeAnchor.gameObject);
-                activeAnchor = null;
-            }
+            ClearActiveAnchor();
+            lastARCoreSessionPose = Pose.identity;
             if (Mode == ARTrackingMode.ARCore)
             {
                 SetPlanesVisible(true);

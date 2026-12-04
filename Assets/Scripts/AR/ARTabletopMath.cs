@@ -47,5 +47,15 @@ namespace LightSouls.AR
             Vector3 originPos = contentPivotWorld - (invRot * anchorPos) * safeScale;
             return new Pose(originPos, invRot);
         }
+
+        public static string FormatPlacementStatus(bool isARCore, bool hasActiveAnchor, Vector2 planeSizeMeters, float originScale)
+        {
+            if (!isARCore)
+                return $"Camera + Gyro Fallback · Scale {originScale:0.0}x";
+
+            return hasActiveAnchor
+                ? $"ARCore đã neo ({planeSizeMeters.x:0.00}m×{planeSizeMeters.y:0.00}m) · Scale {originScale:0.0}x"
+                : $"ARCore chưa tạo được neo (tạm đặt tại điểm chạm) · Scale {originScale:0.0}x";
+        }
     }
 }

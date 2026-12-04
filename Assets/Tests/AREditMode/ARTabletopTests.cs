@@ -104,5 +104,18 @@ namespace LightSouls.AR.Tests
             Assert.IsNotEmpty(apis);
             Assert.AreEqual(GraphicsDeviceType.OpenGLES3, apis[0], "OpenGLES3 should be primary for reliable ARCore camera feed.");
         }
+
+        [Test]
+        public void FormatPlacementStatusRequiresActiveAnchorForARCoreAnchoredLabel()
+        {
+            string anchored = ARTabletopMath.FormatPlacementStatus(true, true, new Vector2(0.80f, 0.90f), 24f);
+            string unanchored = ARTabletopMath.FormatPlacementStatus(true, false, new Vector2(0.80f, 0.90f), 24f);
+            string fallback = ARTabletopMath.FormatPlacementStatus(false, false, new Vector2(0.80f, 0.90f), 24f);
+
+            StringAssert.Contains("ARCore đã neo", anchored);
+            StringAssert.DoesNotContain("ARCore đã neo", unanchored);
+            StringAssert.Contains("ARCore chưa tạo được neo", unanchored);
+            StringAssert.Contains("Camera + Gyro Fallback", fallback);
+        }
     }
 }

@@ -3,6 +3,7 @@ using LightSouls.Combat.UI;
 using LightSouls.Common;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEngine.XR.ARFoundation;
 
 namespace LightSouls.AR
 {
@@ -71,7 +72,7 @@ namespace LightSouls.AR
             }
 
             telemetryLabel.text =
-                $"FPS: {fps:0.0}   |   AR: {modeName}\n" +
+                $"FPS: {fps:0.0}   |   AR: {modeName}   |   Session: {ARSession.state}   |   Anchor: {(anchorRig.HasActiveAnchor ? "OK" : "NULL")}\n" +
                 $"Mặt phẳng: {anchorRig.DetectedPlaneCount} ({plane.x:0.00}×{plane.y:0.00}m)   |   Scale: {anchorRig.CurrentOriginScale:0.0}x\n" +
                 $"Đấu trường: {(bootstrap != null ? bootstrap.ActiveArenaLabel : "-")}   |   Địch: {(bootstrap != null ? bootstrap.AliveEnemyCount : 0)}\n" +
                 $"DL Backend: {(bootstrap != null ? bootstrap.ActiveRuneBackend.ToString() : "-")}   |   Rune: {runeInfo}";
