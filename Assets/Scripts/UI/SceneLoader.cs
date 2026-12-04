@@ -14,6 +14,8 @@ namespace LightSouls.UI
 
         public static void LoadGame() => Load(SceneNames.Game);
 
+        public static void LoadARArena() => Load(SceneNames.ARArena);
+
         /// <summary>Về sảnh, giữ nguyên lượt chơi (xu, túi đồ). Dùng sau khi qua màn.</summary>
         public static void LoadLobby() => Load(SceneNames.Lobby);
 
@@ -25,6 +27,12 @@ namespace LightSouls.UI
         {
             RunState.Reset();
             LoadLobby();
+        }
+
+        public static void StartARArena()
+        {
+            RunState.Reset();
+            LoadARArena();
         }
 
         public static void QuitGame()

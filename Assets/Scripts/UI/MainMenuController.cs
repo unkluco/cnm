@@ -1,3 +1,4 @@
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -23,9 +24,40 @@ namespace LightSouls.UI
             }
 
             playButton.onClick.AddListener(SceneLoader.StartNewRun);
+            AddARArenaButton();
             quitButton.onClick.AddListener(SceneLoader.QuitGame);
             settingsButton.onClick.AddListener(OpenSettings);
             settingsButton.gameObject.SetActive(settingsScreen != null);
+        }
+
+        private void AddARArenaButton()
+        {
+            if (playButton == null || !Application.CanStreamedLevelBeLoaded(Common.SceneNames.ARArena))
+            {
+                return;
+            }
+
+            var parent = playButton.transform.parent;
+            if (parent != null && parent.Find("Button_ARArena") != null)
+            {
+                return;
+            }
+
+            var arGo = Instantiate(playButton.gameObject, parent);
+            arGo.name = "Button_ARArena";
+            arGo.transform.SetSiblingIndex(playButton.transform.GetSiblingIndex() + 1);
+
+            var arButton = arGo.GetComponent<Button>();
+            if (arButton != null)
+            {
+                arButton.onClick = new Button.ButtonClickedEvent();
+                arButton.onClick.AddListener(SceneLoader.StartARArena);
+            }
+
+            var tmp = arGo.GetComponentInChildren<TMP_Text>(true);
+            if (tmp != null) tmp.text = "ĐẤU TRƯỜNG AR";
+            var legacyText = arGo.GetComponentInChildren<Text>(true);
+            if (legacyText != null) legacyText.text = "ĐẤU TRƯỜNG AR";
         }
 
         private void Start()
