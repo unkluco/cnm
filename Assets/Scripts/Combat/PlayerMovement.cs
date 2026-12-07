@@ -74,6 +74,9 @@ namespace LightSouls.Combat
         private bool _isInputActive = true;
         private bool _runeDashMode;
 
+        /// <summary>Khi bật (chế độ AR), hướng di chuyển và lướt bám theo góc nhìn của Camera.main.</summary>
+        public bool CameraRelativeMovement { get; set; }
+
         private bool _isDashing = false;
         private float _lastDashTime = -999f;
         private Vector3 _dashDirection;
@@ -205,7 +208,8 @@ namespace LightSouls.Combat
             // Xác định hướng lướt: ưu tiên hướng đang di chuyển
             if (IsMoving)
             {
-                _dashDirection = new Vector3(_inputVector.x, 0f, _inputVector.y).normalized;
+                _dashDirection = InputToWorldDirection(_inputVector).normalized;
+                if (_dashDirection.sqrMagnitude < 0.0001f) _dashDirection = transform.forward;
             }
             else
             {
@@ -326,10 +330,30 @@ namespace LightSouls.Combat
             }
         }
 
+        private Vector3 InputToWorldDirection(Vector2 input)
+        {
+            if (!CameraRelativeMovement || Camera.main == null)
+            {
+                return new Vector3(input.x, 0f, input.y);
+            }
+
+            Transform cam = Camera.main.transform;
+            Vector3 forward = cam.forward;
+            forward.y = 0f;
+            if (forward.sqrMagnitude < 0.0001f)
+            {
+                forward = cam.up;
+                forward.y = 0f;
+            }
+            forward.Normalize();
+            Vector3 right = Vector3.Cross(Vector3.up, forward).normalized;
+            return right * input.x + forward * input.y;
+        }
+
         private void ApplyMovement()
         {
             // Chuyển đổi input 2D sang không gian 3D thế giới (X và Z)
-            Vector3 moveDirection = new Vector3(_inputVector.x, 0f, _inputVector.y);
+            Vector3 moveDirection = InputToWorldDirection(_inputVector);
             Vector3 motion = moveDirection * (EffectiveMoveSpeed * Time.deltaTime);
 
             // Xử lý trọng lực để chân luôn chạm sàn Y=0
@@ -350,9 +374,12 @@ namespace LightSouls.Combat
         {
             if (_inputVector.sqrMagnitude > 0.04f)
             {
-                Vector3 targetDir = new Vector3(_inputVector.x, 0f, _inputVector.y);
-                Quaternion targetRot = Quaternion.LookRotation(targetDir, Vector3.up);
-                transform.rotation = Quaternion.Slerp(transform.rotation, targetRot, rotationSpeed * Time.deltaTime);
+                Vector3 targetDir = InputToWorldDirection(_inputVector);
+                if (targetDir.sqrMagnitude > 0.0001f)
+                {
+                    Quaternion targetRot = Quaternion.LookRotation(targetDir, Vector3.up);
+                    transform.rotation = Quaternion.Slerp(transform.rotation, targetRot, rotationSpeed * Time.deltaTime);
+                }
             }
         }
 

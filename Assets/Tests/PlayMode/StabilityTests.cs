@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Linq;
+using LightSouls.AR;
 using LightSouls.Combat;
 using LightSouls.Combat.Enemies;
 using LightSouls.Combat.Items;
@@ -13,6 +14,7 @@ using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
+using UnityEngine.UI;
 using Object = UnityEngine.Object;
 
 namespace LightSouls.Stability.Tests
@@ -47,6 +49,39 @@ namespace LightSouls.Stability.Tests
             SceneLoader.LoadMainMenu();
             yield return WaitFor(() => SceneManager.GetActiveScene().name == SceneNames.MainMenu,
                 "MainMenu did not load.");
+        }
+
+        [UnityTest]
+        public IEnumerator ArenaCanBePlacedAndRestartedAfterDefeat()
+        {
+            SceneLoader.StartARArena();
+            yield return WaitFor(() => SceneManager.GetActiveScene().name == SceneNames.ARArena,
+                "AR arena did not load.");
+            var rig = Object.FindAnyObjectByType<ARTabletopAnchorRig>();
+            Assert.NotNull(rig);
+            yield return WaitFor(() => rig.Mode != ARTrackingMode.Initializing, "AR tracking did not initialize.");
+            var placeButton = GameObject.Find("Button_PlaceArena").GetComponent<Button>();
+            placeButton.onClick.Invoke();
+            var player = FindPlayer();
+            Assert.IsTrue(rig.IsPlaced);
+            Assert.NotNull(player);
+            Assert.IsTrue(player.Movement.CameraRelativeMovement);
+            Assert.Greater(Object.FindAnyObjectByType<EnemySpawner>().AliveEnemyCount, 0);
+
+            var result = Object.FindAnyObjectByType<GameResultScreen>();
+            Assert.NotNull(result);
+            RunState.AddCoins(19);
+            player.GetComponent<HealthComponent>()
+                .TakeDamage(new DamageInfo(100000f, null, player.transform.position));
+            Assert.IsTrue(GameResultScreen.IsOpen);
+
+            var retryButton = result.GetComponentsInChildren<Button>().Single(button => button.name == "RetryButton");
+            retryButton.onClick.Invoke();
+            yield return WaitFor(() => result == null, "Retry did not reload the scene.");
+            Assert.AreEqual(SceneNames.ARArena, SceneManager.GetActiveScene().name);
+            Assert.AreEqual(0, RunState.Coins);
+            Assert.AreEqual(1f, Time.timeScale);
+            Assert.IsFalse(GameResultScreen.IsOpen);
         }
 
         [UnityTest]
