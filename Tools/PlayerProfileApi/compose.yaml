@@ -1,0 +1,53 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: light-souls-profile-api
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      ADAFRUIT_IO_USERNAME: ${ADAFRUIT_IO_USERNAME:-}
+      ADAFRUIT_IO_KEY: ${ADAFRUIT_IO_KEY:-}
+      ADAFRUIT_IO_BASE_URL: ${ADAFRUIT_IO_BASE_URL:-https://io.adafruit.com}
+      ADAFRUIT_IO_TIMEOUT_SECONDS: ${ADAFRUIT_IO_TIMEOUT_SECONDS:-8.0}
+      ADAFRUIT_IO_FEED_PREFIX: ${ADAFRUIT_IO_FEED_PREFIX:-}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-3600}
+      LOGIN_RATE_LIMIT_MAX_ATTEMPTS: ${LOGIN_RATE_LIMIT_MAX_ATTEMPTS:-5}
+      LOGIN_RATE_LIMIT_WINDOW_SECONDS: ${LOGIN_RATE_LIMIT_WINDOW_SECONDS:-60}
+      SQLITE_DB_PATH: /data/player_profiles.db
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      - player_profile_data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: light-souls-profile-caddy
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      TLS_SITE: ${TLS_SITE:-localhost}
+    ports:
+      - "${HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - player_profile_caddy_data:/data
+      - player_profile_caddy_config:/config
+
+volumes:
+  player_profile_data:
+  player_profile_caddy_data:
+  player_profile_caddy_config:
