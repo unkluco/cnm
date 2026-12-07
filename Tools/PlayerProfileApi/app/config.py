@@ -1,5 +1,5 @@
 from functools import lru_cache
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -10,6 +10,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     adafruit_io_username: str = Field(default="", alias="ADAFRUIT_IO_USERNAME")
@@ -18,10 +19,7 @@ class Settings(BaseSettings):
     adafruit_io_timeout_seconds: float = Field(default=8.0, alias="ADAFRUIT_IO_TIMEOUT_SECONDS")
     adafruit_io_feed_prefix: str = Field(default="", alias="ADAFRUIT_IO_FEED_PREFIX")
 
-    jwt_secret: str = Field(
-        default="dev-only-change-jwt-secret-min-32-chars",
-        alias="JWT_SECRET",
-    )
+    jwt_secret: str = Field(alias="JWT_SECRET", repr=False)
     access_token_ttl_seconds: int = Field(default=3600, alias="ACCESS_TOKEN_TTL_SECONDS")
 
     login_rate_limit_max_attempts: int = Field(default=5, alias="LOGIN_RATE_LIMIT_MAX_ATTEMPTS")
@@ -29,6 +27,17 @@ class Settings(BaseSettings):
 
     sqlite_db_path: str = Field(default="/data/player_profiles.db", alias="SQLITE_DB_PATH")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def require_private_jwt_secret(cls, value: str) -> str:
+        secret = value.strip()
+        if len(secret) < 32 or secret in {
+            "dev-only-change-jwt-secret-min-32-chars",
+            "replace-with-a-long-random-secret-key-min-32-chars",
+        }:
+            raise ValueError("JWT_SECRET must be a private value of at least 32 characters.")
+        return value
 
     @property
     def adafruit_configured(self) -> bool:

@@ -42,7 +42,7 @@ cp .env.example .env
 | `JWT_SECRET` | Khóa bí mật ký Bearer token | Chuỗi ngẫu nhiên $\ge 32$ ký tự |
 | `ACCESS_TOKEN_TTL_SECONDS` | Thời hạn token (giây) | Mặc định `3600` |
 | `HTTPS_PORT` | Cổng HTTPS qua Caddy | Mặc định `8443` |
-| `API_PORT` | Cổng HTTP trực tiếp | Mặc định `8000` |
+| `API_PORT` | Cổng HTTP trên `127.0.0.1` | Mặc định `8000` |
 | `TLS_SITE` | Tên host cho cert nội bộ Caddy | Mặc định `localhost` (đổi thành IP LAN nếu test từ điện thoại thật) |
 
 ### 2.2. Khởi chạy
@@ -52,8 +52,8 @@ cd Tools/PlayerProfileApi
 docker compose up --build
 ```
 
-- **Base URL cho Unity qua mạng (HTTPS):** `https://<host>:8443` (trên cùng máy: `https://localhost:8443`, dùng chứng chỉ tự ký nội bộ của Caddy khi thử nghiệm).
-- **Base URL thử nhanh nội bộ / Swagger UI:** `http://localhost:8000` (Swagger UI tại `http://localhost:8000/docs`).
+- **Base URL cho Unity qua mạng (HTTPS)** là `https://<host>:8443`. Đặt `TLS_SITE` thành đúng tên máy hoặc IP trong URL và cài CA nội bộ của Caddy lên thiết bị kiểm thử. Trên máy chủ có thể dùng `https://localhost:8443` khi `TLS_SITE=localhost`.
+- **Base URL thử nhanh nội bộ / Swagger UI** là `http://127.0.0.1:8000`. Swagger UI ở `/docs`.
 
 ---
 

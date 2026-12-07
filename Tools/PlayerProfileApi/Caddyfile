@@ -1,9 +1,10 @@
 {
     admin off
     local_certs
+    default_sni {$TLS_SITE:localhost}
 }
 
-https://{$TLS_SITE:localhost}:8443, https://127.0.0.1:8443 {
+https://{$TLS_SITE:localhost}:8443 {
     tls internal
     reverse_proxy api:8000
 }

@@ -29,7 +29,7 @@ cp .env.example .env
 Mở `.env` và điền thông tin thật (không commit `.env` lên Git):
 - `ADAFRUIT_IO_USERNAME`: tên tài khoản dịch vụ Adafruit IO.
 - `ADAFRUIT_IO_KEY`: Active Key của Adafruit IO (`aio_...`).
-- `JWT_SECRET`: chuỗi bí mật ngẫu nhiên dài tối thiểu 32 ký tự để ký token đăng nhập.
+- `JWT_SECRET` là khóa ký token đăng nhập. Dùng `python -c "import secrets; print(secrets.token_urlsafe(48))"` để tạo một giá trị riêng cho máy chủ.
 
 ## 3. Khởi chạy bằng Docker Compose
 
@@ -40,8 +40,10 @@ docker compose up --build
 
 Sau khi container khởi động thành công:
 - **HTTPS (khuyến nghị khi gọi qua mạng):** `https://localhost:8443` (chứng chỉ nội bộ tự ký bởi Caddy)
-- **HTTP nội bộ / Swagger UI thử nhanh trên máy:** `http://localhost:8000/docs`
-- **Health check:** `GET http://localhost:8000/health` hoặc `GET https://localhost:8443/health`
+- **HTTP nội bộ / Swagger UI thử nhanh trên máy:** `http://127.0.0.1:8000/docs`
+- **Health check:** `GET http://127.0.0.1:8000/health` hoặc `GET https://localhost:8443/health`
+
+Khi test từ điện thoại, đặt `TLS_SITE` thành tên máy hoặc IP của máy chủ mà điện thoại sẽ gọi. Thiết bị cần tin cậy CA nội bộ của Caddy để xác thực HTTPS.
 
 SQLite được lưu trên Docker volume `player_profile_data` (ánh xạ `/data/player_profiles.db`), nên khi tạo lại container (`docker compose up -d --force-recreate`), toàn bộ tài khoản và liên kết feed vẫn được giữ nguyên.
 
