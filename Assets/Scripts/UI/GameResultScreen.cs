@@ -1,3 +1,4 @@
+using LightSouls.Common;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -6,7 +7,7 @@ namespace LightSouls.UI
     /// <summary>
     /// Màn Thua trong Scene Game. GameBootstrap gọi ShowDefeat() khi người chơi chết.
     /// Màn Qua màn cũ vẫn giữ để thử UI; luồng vượt ngục hiện chuyển qua cổng bí ẩn.
-    /// Thua: "Chơi lại" bắt đầu lượt mới ở sảnh (mất xu và đồ). Qua màn: "Về sảnh" giữ nguyên lượt chơi. Có thể thử từ menu chuột phải của component trong Inspector.
+    /// "Chơi lại" bắt đầu lượt mới ở sảnh hoặc đấu trường AR. "Về sảnh" sau khi qua màn giữ nguyên lượt chơi.
     /// </summary>
     public class GameResultScreen : MonoBehaviour
     {
@@ -27,7 +28,10 @@ namespace LightSouls.UI
         {
             defeatPanel.SetActive(false);
             victoryPanel.SetActive(false);
-            defeatRetryButton.onClick.AddListener(SceneLoader.StartNewRun);
+            if (gameObject.scene.name == SceneNames.ARArena)
+                defeatRetryButton.onClick.AddListener(SceneLoader.StartARArena);
+            else
+                defeatRetryButton.onClick.AddListener(SceneLoader.StartNewRun);
             // Qua màn: về sảnh, giữ xu và túi đồ để mua thêm rồi vào ngục tiếp.
             victoryRetryButton.onClick.AddListener(SceneLoader.LoadLobby);
             defeatMainMenuButton.onClick.AddListener(SceneLoader.LoadMainMenu);
