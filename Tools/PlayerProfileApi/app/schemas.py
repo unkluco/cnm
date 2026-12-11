@@ -97,6 +97,34 @@ class PlayerProfileResponse(BaseModel):
     updatedAt: Optional[str] = None
 
 
+class SaveSlotRecord(BaseModel):
+    """Một ô trong túi đồ, trang bị hoặc túi nguyên liệu của người chơi."""
+
+    slotKey: str = Field(..., min_length=1, max_length=128)
+    itemId: str = Field(..., min_length=1, max_length=128)
+    count: StrictInt = Field(..., ge=1)
+
+
+class UpdatePlayerSaveRequest(BaseModel):
+    """Payload lưu xu, món đồ và nguyên liệu gửi từ Unity. Bỏ qua mọi playerId giả mạo nếu có."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    coins: StrictInt = Field(..., ge=0)
+    inventorySlots: list[SaveSlotRecord] = Field(default_factory=list)
+
+
+class PlayerSaveResponse(BaseModel):
+    """Trạng thái lưu túi đồ, nguyên liệu và tiền xu trong SQLite của tài khoản."""
+
+    schemaVersion: int = SCHEMA_VERSION
+    playerId: str
+    coins: int = 0
+    inventorySlots: list[SaveSlotRecord] = Field(default_factory=list)
+    hasSave: bool = False
+    updatedAt: Optional[str] = None
+
+
 class HealthResponse(BaseModel):
     """Trạng thái sức khỏe dịch vụ API."""
 

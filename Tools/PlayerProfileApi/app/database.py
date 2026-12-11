@@ -1,8 +1,9 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
-from typing import Optional
+from typing import Any, Optional
 
 
 class DuplicateUsernameError(Exception):
@@ -19,6 +20,16 @@ class PlayerRecord:
     password_hash: str
     feed_key: str
     created_at: str
+
+
+@dataclass(frozen=True)
+class PlayerSaveRecord:
+    """Bản lưu trạng thái xu, túi đồ và nguyên liệu của người chơi trong SQLite."""
+
+    player_id: str
+    coins: int
+    inventory_slots: list[dict[str, Any]]
+    updated_at: str
 
 
 class PlayerDatabase:
@@ -50,6 +61,17 @@ class PlayerDatabase:
                     password_hash TEXT NOT NULL,
                     feed_key TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS player_saves (
+                    player_id TEXT PRIMARY KEY,
+                    coins INTEGER NOT NULL DEFAULT 0,
+                    inventory_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
                 );
                 """
             )
@@ -126,6 +148,67 @@ class PlayerDatabase:
                 (player_id,),
             ).fetchone()
         return self._row_to_record(row)
+
+    def get_player_save(self, player_id: str) -> Optional[PlayerSaveRecord]:
+        """Lấy bản lưu xu, vật phẩm và nguyên liệu mới nhất theo player_id."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT player_id, coins, inventory_json, updated_at
+                FROM player_saves
+                WHERE player_id = ?;
+                """,
+                (player_id,),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        try:
+            slots = json.loads(row["inventory_json"])
+            if not isinstance(slots, list):
+                slots = []
+        except json.JSONDecodeError:
+            slots = []
+
+        return PlayerSaveRecord(
+            player_id=row["player_id"],
+            coins=max(0, int(row["coins"])),
+            inventory_slots=slots,
+            updated_at=row["updated_at"],
+        )
+
+    def upsert_player_save(
+        self,
+        player_id: str,
+        coins: int,
+        inventory_slots: list[dict[str, Any]],
+    ) -> PlayerSaveRecord:
+        """Lưu hoặc cập nhật xu, món đồ và nguyên liệu của người chơi vào SQLite."""
+        safe_coins = max(0, int(coins))
+        updated_at = datetime.now(timezone.utc).isoformat()
+        serialized_slots = json.dumps(inventory_slots, separators=(",", ":"), ensure_ascii=False)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO player_saves (player_id, coins, inventory_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(player_id) DO UPDATE SET
+                    coins = excluded.coins,
+                    inventory_json = excluded.inventory_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (player_id, safe_coins, serialized_slots, updated_at),
+            )
+            conn.commit()
+
+        return PlayerSaveRecord(
+            player_id=player_id,
+            coins=safe_coins,
+            inventory_slots=inventory_slots,
+            updated_at=updated_at,
+        )
 
     @staticmethod
     def _row_to_record(row: Optional[sqlite3.Row]) -> Optional[PlayerRecord]:

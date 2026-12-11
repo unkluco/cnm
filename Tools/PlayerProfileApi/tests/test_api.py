@@ -391,3 +391,68 @@ def test_log_redaction_strips_sensitive_values() -> None:
     assert "eyJhbGciOiJIUzI1NiJ9" not in masked
     assert "aio_1234567890abcdef" not in masked
     assert "MySecret123" not in masked
+
+
+def test_player_save_coins_items_materials_and_isolation(tmp_path: Path) -> None:
+    transport = InMemoryAdafruitTransport()
+    app1, _, _ = build_test_app(tmp_path, transport=transport)
+
+    with TestClient(app1) as client1:
+        reg_a = client1.post(
+            "/auth/register",
+            json={"username": "crafter_a", "password": "Password123!", "displayName": "Crafter A"},
+        ).json()
+        reg_b = client1.post(
+            "/auth/register",
+            json={"username": "crafter_b", "password": "Password123!", "displayName": "Crafter B"},
+        ).json()
+        tok_a = client1.post("/auth/login", json={"username": "crafter_a", "password": "Password123!"}).json()["accessToken"]
+        tok_b = client1.post("/auth/login", json={"username": "crafter_b", "password": "Password123!"}).json()["accessToken"]
+
+        # Chưa từng lưu -> hasSave=False, coins=0, inventorySlots=[]
+        init_a = client1.get("/me/save", headers={"Authorization": f"Bearer {tok_a}"})
+        assert init_a.status_code == 200
+        assert init_a.json()["hasSave"] is False
+        assert init_a.json()["coins"] == 0
+        assert init_a.json()["inventorySlots"] == []
+
+        # Lưu xu, vũ khí, trang bị và nguyên liệu (kèm playerId giả của B -> vẫn chỉ lưu cho A)
+        payload_a = {
+            "playerId": reg_b["playerId"],
+            "coins": 350,
+            "inventorySlots": [
+                {"slotKey": "hotbar/0", "itemId": "weapon.iron_sword", "count": 1},
+                {"slotKey": "equip/armor", "itemId": "armor.leather_vest", "count": 1},
+                {"slotKey": "material/material.iron_shard", "itemId": "material.iron_shard", "count": 7},
+            ],
+        }
+        put_a = client1.put("/me/save", headers={"Authorization": f"Bearer {tok_a}"}, json=payload_a)
+        assert put_a.status_code == 200
+        assert put_a.json()["hasSave"] is True
+        assert put_a.json()["playerId"] == reg_a["playerId"]
+        assert put_a.json()["coins"] == 350
+        assert len(put_a.json()["inventorySlots"]) == 3
+
+        # Tài khoản B không bị ảnh hưởng
+        get_b = client1.get("/me/save", headers={"Authorization": f"Bearer {tok_b}"})
+        assert get_b.status_code == 200
+        assert get_b.json()["hasSave"] is False
+
+        # Xu âm bị từ chối 422
+        bad_save = client1.put(
+            "/me/save",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"coins": -5, "inventorySlots": []},
+        )
+        assert bad_save.status_code == 422
+
+    # Giả lập tạo lại container gắn cùng SQLite DB -> vẫn tải lại đúng xu, đồ và nguyên liệu
+    app2, _, _ = build_test_app(tmp_path, transport=transport)
+    with TestClient(app2) as client2:
+        tok_a2 = client2.post("/auth/login", json={"username": "crafter_a", "password": "Password123!"}).json()["accessToken"]
+        reloaded = client2.get("/me/save", headers={"Authorization": f"Bearer {tok_a2}"})
+        assert reloaded.status_code == 200
+        assert reloaded.json()["hasSave"] is True
+        assert reloaded.json()["coins"] == 350
+        assert reloaded.json()["inventorySlots"] == payload_a["inventorySlots"]
+
