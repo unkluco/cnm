@@ -166,15 +166,54 @@ Lưu thống kê tích lũy của tài khoản đang đăng nhập lên Adafruit
 
 **Response `200 OK`:** Trả về đúng cấu trúc `PlayerProfileResponse` như `GET /me/profile` sau khi Adafruit IO đã xác nhận lưu thành công.
 
+### 3.6. `GET /me/save` (SQLite)
+Tải trạng thái tiền xu, các món đồ (`hotbar`, `backpack`, `equip`) và túi nguyên liệu chế tạo (`material/...`) mới nhất đã lưu trong SQLite (`player_saves`) của tài khoản đang đăng nhập.
+
+**Response `200 OK`:**
+```json
+{
+  "schemaVersion": 1,
+  "playerId": "player-3a7f9c12e04b81d5",
+  "coins": 350,
+  "inventorySlots": [
+    { "slotKey": "hotbar/0", "itemId": "weapon.iron_sword", "count": 1 },
+    { "slotKey": "equip/armor", "itemId": "armor.leather_vest", "count": 1 },
+    { "slotKey": "material/material.iron_shard", "itemId": "material.iron_shard", "count": 7 }
+  ],
+  "hasSave": true,
+  "updatedAt": "2026-12-11T10:35:00+00:00"
+}
+```
+*(Tài khoản mới chưa từng lưu trả về `"hasSave": false`, `"coins": 0`, `"inventorySlots": []`.)*
+
+### 3.7. `PUT /me/save` (SQLite)
+Lưu tiền xu, toàn bộ vật phẩm và nguyên liệu chế tạo hiện tại vào bảng `player_saves` trong SQLite theo `player_id` từ Bearer token (không tốn quota Adafruit IO).
+
+**Request:**
+```json
+{
+  "coins": 350,
+  "inventorySlots": [
+    { "slotKey": "hotbar/0", "itemId": "weapon.iron_sword", "count": 1 },
+    { "slotKey": "equip/armor", "itemId": "armor.leather_vest", "count": 1 },
+    { "slotKey": "material/material.iron_shard", "itemId": "material.iron_shard", "count": 7 }
+  ]
+}
+```
+
+**Response `200 OK`:** Trả về cấu trúc `PlayerSaveResponse` như `GET /me/save`.
+
 ---
 
 ## 4. Tích hợp với `RunState` trong Unity
 
-Khi ghép màn hình Hồ sơ vào Unity (ở luồng kết thúc lượt chơi):
-- Số hầm ngục đã vào lấy từ `RunState.DungeonsEntered`.
-- Số phòng chiến đấu đã dọn lấy từ `RunState.CombatRoomsCleared`.
-- Số lượt đã kết thúc (`runsCompleted`) và boss đã hạ (`bossesDefeated`) cộng dồn vào bộ đếm tích lũy của người chơi trước khi gọi `PUT /me/stats`.
-- Không ghi cứng URL hay token trong code C#; cấu hình Base URL qua cấu hình runtime/ScriptableObject để dễ trỏ tới `https://<server>:8443` hoặc `http://localhost:8000` khi thử Editor.
+Luồng tích hợp chạy qua `LightSouls.Account.AccountService` lắng nghe sự kiện `RunState.RunEnded(RunSummary)`:
+- Số hầm ngục đã vào lấy từ `RunState.DungeonsEntered` (ghi bởi `RunState.RecordDungeonEntry()`).
+- Số phòng chiến đấu đã dọn lấy từ `RunState.CombatRoomsCleared` (ghi bởi `RunState.RecordCombatClear()`).
+- Số boss đã hạ lấy từ `RunState.BossesDefeated` (ghi bởi `RunState.RecordBossDefeat()` trong `GameBootstrap.HandleWaveDefeated`).
+- Khi thua (`GameBootstrap.FinishGameDefeat`) hoặc thoát về menu chính giữa lượt (`SceneLoader.LoadMainMenu`), hệ thống gọi `RunState.EndRun(RunEndReason)`. `RunState.EndRun` chụp `RunSummary`, bỏ qua nếu `DungeonsEntered == 0`, và chỉ phát `RunEnded` đúng một lần mỗi lượt.
+- `RunStatsLedger` tính tổng mục tiêu (`baseline + số liệu của lượt`, `runsCompleted + 1`) và `AccountService` gửi `PUT /me/stats` một lần khi hết lượt.
+- Không ghi cứng URL hay token trong code C#; cấu hình `baseUrl` qua `ProfileApiConfigSO` (`Assets/ScriptableObjects/Account/Resources/ProfileApiConfig.asset`).
 
 ---
 

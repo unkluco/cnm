@@ -23,6 +23,45 @@ namespace LightSouls.Common
         }
     }
 
+    /// <summary>Lý do kết thúc một lượt chơi.</summary>
+    public enum RunEndReason
+    {
+        Defeat = 0,
+        Abandoned = 1
+    }
+
+    /// <summary>Ảnh chụp thống kê của một lượt chơi tại thời điểm kết thúc.</summary>
+    public readonly struct RunSummary
+    {
+        public readonly int DungeonsEntered;
+        public readonly int CombatRoomsCleared;
+        public readonly int BossesDefeated;
+        public readonly RunEndReason Reason;
+
+        public RunSummary(int dungeonsEntered, int combatRoomsCleared, int bossesDefeated, RunEndReason reason)
+        {
+            DungeonsEntered = dungeonsEntered;
+            CombatRoomsCleared = combatRoomsCleared;
+            BossesDefeated = bossesDefeated;
+            Reason = reason;
+        }
+    }
+
+    /// <summary>Ảnh chụp xu, vật phẩm và nguyên liệu của người chơi để lưu lên SQLite.</summary>
+    public readonly struct RunSaveSnapshot
+    {
+        public readonly int Coins;
+        public readonly IReadOnlyList<ItemSlotRecord> InventorySlots;
+        public readonly bool HasInventorySnapshot;
+
+        public RunSaveSnapshot(int coins, IReadOnlyList<ItemSlotRecord> inventorySlots, bool hasInventorySnapshot)
+        {
+            Coins = coins;
+            InventorySlots = inventorySlots;
+            HasInventorySnapshot = hasInventorySnapshot;
+        }
+    }
+
     /// <summary>
     /// Dữ liệu của một lượt chơi, giữ nguyên khi chuyển Scene (sảnh → ngục → sảnh).
     /// Chỉ sống trong bộ nhớ: tắt game là mất. Lưu xuống máy sẽ làm ở đợt sau.
@@ -38,14 +77,63 @@ namespace LightSouls.Common
         private static readonly List<int> bossRotation = new List<int>();
         private static int lastBossIndex = -1, bossRosterSize;
         private static readonly Dictionary<string, float> combatCooldowns = new Dictionary<string, float>();
+        private static bool runEndedForCurrentRun;
 
         public static int DungeonsEntered { get; private set; }
         public static int CombatRoomsCleared { get; private set; }
+        public static int BossesDefeated { get; private set; }
         private static float nextDungeonHealth=1f;
         public static void CarryHealthToNextDungeon(float fraction)=>nextDungeonHealth=Mathf.Clamp(fraction,.05f,1f);
         public static float ConsumeDungeonHealth(){float value=nextDungeonHealth;nextDungeonHealth=1f;return value;}
         public static void RecordDungeonEntry() => DungeonsEntered++;
         public static void RecordCombatClear() => CombatRoomsCleared++;
+        public static void RecordBossDefeat() => BossesDefeated++;
+
+        /// <summary>Phát đúng một lần mỗi lượt khi lượt chơi kết thúc và đã vào ít nhất một ngục.</summary>
+        public static event Action<RunSummary> RunEnded;
+
+        /// <summary>Phát khi người chơi quay về Menu chính hoặc kết thúc/qua màn để lưu xu, đồ và nguyên liệu.</summary>
+        public static event Action<RunSaveSnapshot> SaveRequested;
+
+        /// <summary>Phát ngay sau Reset() khi bắt đầu lượt chơi mới (StartNewRun) để nạp lại đồ/xu đã lưu.</summary>
+        public static event Action NewRunStarted;
+
+        /// <summary>
+        /// Kết thúc lượt chơi hiện tại và phát RunEnded với ảnh chụp số liệu tại thời điểm gọi.
+        /// Bỏ qua nếu chưa vào ngục nào (DungeonsEntered == 0) hoặc đã kết thúc lượt này rồi.
+        /// </summary>
+        public static void EndRun(RunEndReason reason)
+        {
+            if (runEndedForCurrentRun || DungeonsEntered <= 0)
+            {
+                return;
+            }
+
+            runEndedForCurrentRun = true;
+            var summary = new RunSummary(DungeonsEntered, CombatRoomsCleared, BossesDefeated, reason);
+            RunEnded?.Invoke(summary);
+        }
+
+        /// <summary>Chụp xu, túi đồ và nguyên liệu hiện có rồi phát SaveRequested.</summary>
+        public static void RequestCloudSave()
+        {
+            var slotsCopy = new List<ItemSlotRecord>(inventorySlots);
+            SaveRequested?.Invoke(new RunSaveSnapshot(Coins, slotsCopy, HasInventorySnapshot));
+        }
+
+        /// <summary>Thông báo vừa Reset để bắt đầu lượt mới từ MainMenu/Chơi lại.</summary>
+        public static void NotifyNewRunStarting()
+        {
+            NewRunStarted?.Invoke();
+        }
+
+        /// <summary>Nạp lại xu, món đồ và nguyên liệu từ bản lưu SQLite của tài khoản.</summary>
+        public static void RestoreSavedRun(int coins, IEnumerable<ItemSlotRecord> slots)
+        {
+            Coins = Mathf.Max(0, coins);
+            CoinsChanged?.Invoke(Coins);
+            SaveInventory(slots);
+        }
         public static float CooldownRemaining(string key) => !string.IsNullOrEmpty(key) && combatCooldowns.TryGetValue(key, out float until)
             ? Mathf.Max(0f, until - Time.time) : 0f;
         public static void StartCooldown(string key, float duration)
@@ -144,7 +232,8 @@ namespace LightSouls.Common
         {
             inventorySlots.Clear();
             bossRotation.Clear();lastBossIndex=-1;bossRosterSize=0;
-            combatCooldowns.Clear(); DungeonsEntered=0; CombatRoomsCleared=0;
+            combatCooldowns.Clear(); DungeonsEntered=0; CombatRoomsCleared=0; BossesDefeated=0;
+            runEndedForCurrentRun = false;
             nextDungeonHealth=1f;
             HasInventorySnapshot = false;
             SelectedDungeonId = string.Empty;
@@ -163,6 +252,9 @@ namespace LightSouls.Common
         private static void ResetOnPlay()
         {
             CoinsChanged = null;
+            RunEnded = null;
+            SaveRequested = null;
+            NewRunStarted = null;
             Reset();
         }
     }

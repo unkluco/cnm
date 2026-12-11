@@ -54,3 +54,43 @@ Có thể chạy test suite bằng container Docker vừa build:
 ```bash
 docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" api pytest tests -v
 ```
+
+## 5. Thử từ Unity và điện thoại
+
+Do Caddy tạo chứng chỉ HTTPS nội bộ tự ký (`tls internal`), Unity Editor hoặc máy khác trong mạng LAN cần tin cậy root CA của Caddy (tuyệt đối không commit file `.crt` lên Git; `.gitignore` đã chặn `*.crt`).
+
+### 5.1. Xuất root CA của Caddy
+Trong thư mục `Tools/PlayerProfileApi` khi container `caddy` đang chạy (volume `player_profile_caddy_data` ánh xạ `/data` trong container):
+
+```bash
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-local-root.crt
+```
+
+### 5.2. Cài root CA lên máy chạy Unity Editor
+- **macOS:** Mở **Keychain Access** $\rightarrow$ chọn **System** (hoặc **login**) $\rightarrow$ kéo thả `caddy-local-root.crt` vào $\rightarrow$ mở chứng chỉ vừa thêm $\rightarrow$ mục **Trust** chọn **Always Trust**.
+- **Windows:** Nháy đúp `caddy-local-root.crt` $\rightarrow$ **Install Certificate…** $\rightarrow$ **Local Machine** $\rightarrow$ **Place all certificates in the following store** $\rightarrow$ **Trusted Root Certification Authorities**.
+
+### 5.3. Lấy vân tay SHA-256 (nếu dùng ghim chứng chỉ `CaddyPinnedCertificateHandler`)
+```bash
+openssl x509 -in caddy-local-root.crt -noout -fingerprint -sha256
+```
+Bỏ dấu `:` để lấy chuỗi 64 ký tự hex dán vào `pinnedRootCaSha256` (và nội dung file `.crt` vào `pinnedRootCaPem`) trong `Assets/ScriptableObjects/Account/Resources/ProfileApiConfig.asset` (chỉ áp dụng trong Editor & Development Build).
+
+### 5.4. Chạy với IP LAN để điện thoại cùng Wi-Fi gọi vào
+1. Mở `Tools/PlayerProfileApi/.env`, đặt `TLS_SITE=<IP-LAN-của-máy>` (ví dụ `TLS_SITE=192.168.1.25`).
+2. Tạo lại container Caddy để cấp chứng chỉ cho IP LAN đó:
+   ```bash
+   docker compose up -d --force-recreate caddy
+   ```
+3. Mở cổng tường lửa cho `HTTPS_PORT` (mặc định `8443`).
+4. Từ máy khác trong cùng mạng LAN, kiểm tra kết nối bằng root CA vừa xuất:
+   ```bash
+   curl --cacert caddy-local-root.crt https://<IP-LAN>:8443/health
+   ```
+5. Trong Unity (`ProfileApiConfig.asset`), đổi `baseUrl` thành `https://<IP-LAN>:8443`.
+
+### 5.5. Đối chiếu và dọn feed thử trên Adafruit IO
+- Mỗi tài khoản có một feed riêng tư tên/khóa dạng `player-<16_hex>` (trùng `playerId`).
+- Vào **Adafruit IO $\rightarrow$ Feeds $\rightarrow$ chọn feed `player-<16_hex>`** để xem điểm dữ liệu mới nhất (chuỗi JSON gồm `schemaVersion`, `playerId`, `displayName`, `stats`, `updatedAt`) và đối chiếu với màn Hồ sơ (`GET /me/profile`) trong game.
+- Sau khi demo xong, có thể vào phần cài đặt của từng feed thử trên Adafruit IO để xóa feed cũ (hoặc gọi API `DELETE /api/v2/{username}/feeds/{feed_key}`).
+

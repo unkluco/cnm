@@ -18,10 +18,13 @@ from app.schemas import (
     LoginResponse,
     PlayerIdentity,
     PlayerProfileResponse,
+    PlayerSaveResponse,
     PlayerStats,
     RegisterRequest,
     RegisterResponse,
     SCHEMA_VERSION,
+    SaveSlotRecord,
+    UpdatePlayerSaveRequest,
     UpdateStatsRequest,
 )
 from app.security import (
@@ -374,6 +377,59 @@ def create_app(
         )
         container.logger.info("Saved profile stats for playerId=%s", player.player_id)
         return snapshot
+
+    @app.get("/me/save", response_model=PlayerSaveResponse, tags=["Save"])
+    async def get_my_save(
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerSaveResponse:
+        saved = container.db.get_player_save(player.player_id)
+        if saved is None:
+            return PlayerSaveResponse(
+                schemaVersion=SCHEMA_VERSION,
+                playerId=player.player_id,
+                coins=0,
+                inventorySlots=[],
+                hasSave=False,
+                updatedAt=None,
+            )
+
+        parsed_slots = [SaveSlotRecord(**slot) for slot in saved.inventory_slots]
+        return PlayerSaveResponse(
+            schemaVersion=SCHEMA_VERSION,
+            playerId=player.player_id,
+            coins=saved.coins,
+            inventorySlots=parsed_slots,
+            hasSave=True,
+            updatedAt=saved.updated_at,
+        )
+
+    @app.put("/me/save", response_model=PlayerSaveResponse, tags=["Save"])
+    async def update_my_save(
+        request_body: UpdatePlayerSaveRequest,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerSaveResponse:
+        slot_dicts = [slot.model_dump() for slot in request_body.inventorySlots]
+        saved = container.db.upsert_player_save(
+            player_id=player.player_id,
+            coins=request_body.coins,
+            inventory_slots=slot_dicts,
+        )
+        container.logger.info(
+            "Saved inventory & coins for playerId=%s (coins=%s, slots=%s)",
+            player.player_id,
+            saved.coins,
+            len(slot_dicts),
+        )
+        return PlayerSaveResponse(
+            schemaVersion=SCHEMA_VERSION,
+            playerId=player.player_id,
+            coins=saved.coins,
+            inventorySlots=request_body.inventorySlots,
+            hasSave=True,
+            updatedAt=saved.updated_at,
+        )
 
     return app
 

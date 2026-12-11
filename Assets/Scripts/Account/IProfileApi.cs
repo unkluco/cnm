@@ -1,0 +1,17 @@
+using System.Threading.Tasks;
+
+namespace LightSouls.Account
+{
+    /// <summary>
+    /// Giao diện gọi API hồ sơ người chơi (tách riêng để kiểm thử EditMode bằng bản giả).
+    /// </summary>
+    public interface IProfileApi
+    {
+        Task<ApiResult<RegisterResponseDto>> RegisterAsync(string username, string password, string displayName);
+        Task<ApiResult<LoginResponseDto>> LoginAsync(string username, string password);
+        Task<ApiResult<PlayerProfileDto>> GetProfileAsync(string accessToken);
+        Task<ApiResult<PlayerProfileDto>> UpdateStatsAsync(string accessToken, UpdateStatsRequestDto stats);
+        Task<ApiResult<PlayerSaveDto>> GetSaveAsync(string accessToken);
+        Task<ApiResult<PlayerSaveDto>> UpdateSaveAsync(string accessToken, UpdatePlayerSaveRequestDto save);
+    }
+}

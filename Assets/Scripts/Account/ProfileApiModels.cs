@@ -1,0 +1,156 @@
+using System;
+
+namespace LightSouls.Account
+{
+    [Serializable]
+    public class RegisterRequestDto
+    {
+        public string username;
+        public string password;
+        public string displayName;
+    }
+
+    [Serializable]
+    public class RegisterResponseDto
+    {
+        public string playerId;
+        public string username;
+        public string displayName;
+        public string feedKey;
+    }
+
+    [Serializable]
+    public class LoginRequestDto
+    {
+        public string username;
+        public string password;
+    }
+
+    [Serializable]
+    public class LoginPlayerDto
+    {
+        public string playerId;
+        public string username;
+        public string displayName;
+    }
+
+    [Serializable]
+    public class LoginResponseDto
+    {
+        public string accessToken;
+        public string tokenType;
+        public string expiresAt;
+        public int expiresInSeconds;
+        public LoginPlayerDto player;
+    }
+
+    [Serializable]
+    public class PlayerStatsDto
+    {
+        public int runsCompleted;
+        public int dungeonsEntered;
+        public int combatRoomsCleared;
+        public int bossesDefeated;
+    }
+
+    [Serializable]
+    public class PlayerProfileDto
+    {
+        public int schemaVersion;
+        public string playerId;
+        public string displayName;
+        public PlayerStatsDto stats;
+        public string updatedAt;
+    }
+
+    [Serializable]
+    public class UpdateStatsRequestDto
+    {
+        public int runsCompleted;
+        public int dungeonsEntered;
+        public int combatRoomsCleared;
+        public int bossesDefeated;
+    }
+
+    [Serializable]
+    public class SaveSlotRecordDto
+    {
+        public string slotKey;
+        public string itemId;
+        public int count;
+    }
+
+    [Serializable]
+    public class UpdatePlayerSaveRequestDto
+    {
+        public int coins;
+        public System.Collections.Generic.List<SaveSlotRecordDto> inventorySlots = new System.Collections.Generic.List<SaveSlotRecordDto>();
+    }
+
+    [Serializable]
+    public class PlayerSaveDto
+    {
+        public int schemaVersion;
+        public string playerId;
+        public int coins;
+        public System.Collections.Generic.List<SaveSlotRecordDto> inventorySlots = new System.Collections.Generic.List<SaveSlotRecordDto>();
+        public bool hasSave;
+        public string updatedAt;
+    }
+
+    [Serializable]
+    public class ErrorDetailDto
+    {
+        public string code;
+        public string message;
+        public bool retryable;
+    }
+
+    [Serializable]
+    public class ErrorResponseDto
+    {
+        public string detail;
+        public ErrorDetailDto error;
+    }
+
+    /// <summary>Kết quả chuẩn hóa trả về từ IProfileApi.</summary>
+    public sealed class ApiResult<T>
+    {
+        public bool Success { get; }
+        public long StatusCode { get; }
+        public T Data { get; }
+        public string ErrorCode { get; }
+        public string ErrorMessage { get; }
+        public bool Retryable { get; }
+        public int RetryAfterSeconds { get; }
+
+        private ApiResult(
+            bool success,
+            long statusCode,
+            T data,
+            string errorCode,
+            string errorMessage,
+            bool retryable,
+            int retryAfterSeconds)
+        {
+            Success = success;
+            StatusCode = statusCode;
+            Data = data;
+            ErrorCode = errorCode;
+            ErrorMessage = errorMessage;
+            Retryable = retryable;
+            RetryAfterSeconds = retryAfterSeconds;
+        }
+
+        public static ApiResult<T> Ok(long statusCode, T data)
+            => new ApiResult<T>(true, statusCode, data, string.Empty, string.Empty, false, 0);
+
+        public static ApiResult<T> Fail(
+            long statusCode,
+            string errorCode,
+            string errorMessage,
+            bool retryable = false,
+            int retryAfterSeconds = 0)
+            => new ApiResult<T>(false, statusCode, default, errorCode ?? string.Empty, errorMessage ?? string.Empty, retryable, retryAfterSeconds);
+    }
+}
