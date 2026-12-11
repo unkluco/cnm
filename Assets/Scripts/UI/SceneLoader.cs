@@ -10,23 +10,33 @@ namespace LightSouls.UI
     /// </summary>
     public static class SceneLoader
     {
-        public static void LoadMainMenu() => Load(SceneNames.MainMenu);
+        public static void LoadMainMenu()
+        {
+            RunState.EndRun(RunEndReason.Abandoned);
+            RunState.RequestCloudSave();
+            Load(SceneNames.MainMenu);
+        }
 
         public static void LoadGame() => Load(SceneNames.Game);
 
         public static void LoadARArena() => Load(SceneNames.ARArena);
 
-        /// <summary>Về sảnh, giữ nguyên lượt chơi (xu, túi đồ). Dùng sau khi qua màn.</summary>
-        public static void LoadLobby() => Load(SceneNames.Lobby);
+        /// <summary>Về sảnh, giữ nguyên lượt chơi (xu, túi đồ) và đồng bộ bản lưu nếu đã đăng nhập.</summary>
+        public static void LoadLobby()
+        {
+            RunState.RequestCloudSave();
+            Load(SceneNames.Lobby);
+        }
 
         /// <summary>
-        /// Bắt đầu lượt chơi mới từ đầu: xóa xu, túi đồ và ngục đã chọn trong RunState rồi vào sảnh.
+        /// Bắt đầu lượt chơi mới từ đầu: xóa xu, túi đồ và ngục đã chọn trong RunState (nạp lại bản lưu cloud nếu đã đăng nhập) rồi vào sảnh.
         /// Dùng cho nút Chơi ở menu chính và nút Chơi lại ở màn Thua.
         /// </summary>
         public static void StartNewRun()
         {
             RunState.Reset();
-            LoadLobby();
+            RunState.NotifyNewRunStarting();
+            Load(SceneNames.Lobby);
         }
 
         public static void StartARArena()
