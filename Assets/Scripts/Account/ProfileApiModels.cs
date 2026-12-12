@@ -85,6 +85,7 @@ namespace LightSouls.Account
     {
         public int coins;
         public System.Collections.Generic.List<SaveSlotRecordDto> inventorySlots = new System.Collections.Generic.List<SaveSlotRecordDto>();
+        public int saveVersion;
     }
 
     [Serializable]
@@ -95,6 +96,7 @@ namespace LightSouls.Account
         public int coins;
         public System.Collections.Generic.List<SaveSlotRecordDto> inventorySlots = new System.Collections.Generic.List<SaveSlotRecordDto>();
         public bool hasSave;
+        public int saveVersion;
         public string updatedAt;
     }
 

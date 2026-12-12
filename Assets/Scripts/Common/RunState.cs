@@ -98,6 +98,12 @@ namespace LightSouls.Common
         /// <summary>Phát ngay sau Reset() khi bắt đầu lượt chơi mới (StartNewRun) để nạp lại đồ/xu đã lưu.</summary>
         public static event Action NewRunStarted;
 
+        /// <summary>Phát mỗi khi túi đồ thay đổi qua SaveInventory.</summary>
+        public static event Action InventoryChanged;
+
+        /// <summary>True trong lúc Reset() hoặc RestoreSavedRun() để auto-save không ghi đè nhầm dữ liệu đang nạp.</summary>
+        public static bool IsApplyingRunLifecycleTransition { get; private set; }
+
         /// <summary>
         /// Kết thúc lượt chơi hiện tại và phát RunEnded với ảnh chụp số liệu tại thời điểm gọi.
         /// Bỏ qua nếu chưa vào ngục nào (DungeonsEntered == 0) hoặc đã kết thúc lượt này rồi.
@@ -130,9 +136,17 @@ namespace LightSouls.Common
         /// <summary>Nạp lại xu, món đồ và nguyên liệu từ bản lưu SQLite của tài khoản.</summary>
         public static void RestoreSavedRun(int coins, IEnumerable<ItemSlotRecord> slots)
         {
-            Coins = Mathf.Max(0, coins);
-            CoinsChanged?.Invoke(Coins);
-            SaveInventory(slots);
+            IsApplyingRunLifecycleTransition = true;
+            try
+            {
+                Coins = Mathf.Max(0, coins);
+                CoinsChanged?.Invoke(Coins);
+                SaveInventory(slots);
+            }
+            finally
+            {
+                IsApplyingRunLifecycleTransition = false;
+            }
         }
         public static float CooldownRemaining(string key) => !string.IsNullOrEmpty(key) && combatCooldowns.TryGetValue(key, out float until)
             ? Mathf.Max(0f, until - Time.time) : 0f;
@@ -225,25 +239,34 @@ namespace LightSouls.Common
                 inventorySlots.AddRange(slots);
             }
             HasInventorySnapshot = true;
+            InventoryChanged?.Invoke();
         }
 
         /// <summary>Bắt đầu lượt chơi mới: xóa xu, túi đồ và ngục đã chọn.</summary>
         public static void Reset()
         {
-            inventorySlots.Clear();
-            bossRotation.Clear();lastBossIndex=-1;bossRosterSize=0;
-            combatCooldowns.Clear(); DungeonsEntered=0; CombatRoomsCleared=0; BossesDefeated=0;
-            runEndedForCurrentRun = false;
-            nextDungeonHealth=1f;
-            HasInventorySnapshot = false;
-            SelectedDungeonId = string.Empty;
-            DungeonGenerationFailed = false;
-            PendingPortalArrivalMessage = string.Empty;
-            var hadCoins = Coins != 0;
-            Coins = 0;
-            if (hadCoins)
+            IsApplyingRunLifecycleTransition = true;
+            try
             {
-                CoinsChanged?.Invoke(Coins);
+                inventorySlots.Clear();
+                bossRotation.Clear();lastBossIndex=-1;bossRosterSize=0;
+                combatCooldowns.Clear(); DungeonsEntered=0; CombatRoomsCleared=0; BossesDefeated=0;
+                runEndedForCurrentRun = false;
+                nextDungeonHealth=1f;
+                HasInventorySnapshot = false;
+                SelectedDungeonId = string.Empty;
+                DungeonGenerationFailed = false;
+                PendingPortalArrivalMessage = string.Empty;
+                var hadCoins = Coins != 0;
+                Coins = 0;
+                if (hadCoins)
+                {
+                    CoinsChanged?.Invoke(Coins);
+                }
+            }
+            finally
+            {
+                IsApplyingRunLifecycleTransition = false;
             }
         }
 
@@ -252,6 +275,7 @@ namespace LightSouls.Common
         private static void ResetOnPlay()
         {
             CoinsChanged = null;
+            InventoryChanged = null;
             RunEnded = null;
             SaveRequested = null;
             NewRunStarted = null;

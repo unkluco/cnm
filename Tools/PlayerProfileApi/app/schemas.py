@@ -112,6 +112,7 @@ class UpdatePlayerSaveRequest(BaseModel):
 
     coins: StrictInt = Field(..., ge=0)
     inventorySlots: list[SaveSlotRecord] = Field(default_factory=list)
+    saveVersion: Optional[StrictInt] = Field(default=None, ge=0)
 
 
 class PlayerSaveResponse(BaseModel):
@@ -122,6 +123,7 @@ class PlayerSaveResponse(BaseModel):
     coins: int = 0
     inventorySlots: list[SaveSlotRecord] = Field(default_factory=list)
     hasSave: bool = False
+    saveVersion: int = 0
     updatedAt: Optional[str] = None
 
 

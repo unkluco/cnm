@@ -59,11 +59,12 @@ docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" api pytest tests
 
 Do Caddy tạo chứng chỉ HTTPS nội bộ tự ký (`tls internal`), Unity Editor hoặc máy khác trong mạng LAN cần tin cậy root CA của Caddy (tuyệt đối không commit file `.crt` lên Git; `.gitignore` đã chặn `*.crt`).
 
-### 5.1. Xuất root CA của Caddy
+### 5.1. Xuất root CA và intermediate CA của Caddy
 Trong thư mục `Tools/PlayerProfileApi` khi container `caddy` đang chạy (volume `player_profile_caddy_data` ánh xạ `/data` trong container):
 
 ```bash
 docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-local-root.crt
+docker compose cp caddy:/data/caddy/pki/authorities/local/intermediate.crt ./caddy-local-intermediate.crt
 ```
 
 ### 5.2. Cài root CA lên máy chạy Unity Editor
@@ -74,7 +75,7 @@ docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ./caddy-local
 ```bash
 openssl x509 -in caddy-local-root.crt -noout -fingerprint -sha256
 ```
-Bỏ dấu `:` để lấy chuỗi 64 ký tự hex dán vào `pinnedRootCaSha256` (và nội dung file `.crt` vào `pinnedRootCaPem`) trong `Assets/ScriptableObjects/Account/Resources/ProfileApiConfig.asset` (chỉ áp dụng trong Editor & Development Build).
+Bỏ dấu `:` để lấy chuỗi 64 ký tự hex dán vào `pinnedRootCaSha256`, và dán **cả hai** chứng chỉ `caddy-local-root.crt` (trước) + `caddy-local-intermediate.crt` (sau) vào `pinnedRootCaPem` trong `Assets/ScriptableObjects/Account/Resources/ProfileApiConfig.asset` (chỉ áp dụng trong Editor & Development Build; trên iOS/Android thiết bị thật bắt buộc phải có cả intermediate CA để kiểm tra chuỗi ký). Hoặc trong Unity Editor chạy menu **`LightSouls > iOS > 1. Configure LAN HTTPS & Pin Caddy Root CA`** để tự điền.
 
 ### 5.4. Chạy với IP LAN để điện thoại cùng Wi-Fi gọi vào
 1. Mở `Tools/PlayerProfileApi/.env`, đặt `TLS_SITE=<IP-LAN-của-máy>` (ví dụ `TLS_SITE=192.168.1.25`).

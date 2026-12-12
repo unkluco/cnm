@@ -22,6 +22,7 @@ namespace LightSouls.Account
     {
         private const string ConfigResourceName = "ProfileApiConfig";
         private const string PendingSavePrefPrefix = "LightSouls.Account.PendingSave.";
+        private const float AutoSaveDebounceSeconds = 2.5f;
         private const int MaxSyncAttempts = 3;
         private static readonly float[] RetryDelaysSeconds = { 1.5f, 3.0f };
 
@@ -35,12 +36,16 @@ namespace LightSouls.Account
         private int statsSyncGeneration;
         private bool isSyncingSave;
         private int saveSyncGeneration;
+        private bool isSaveDirty;
+        private bool pendingResyncAfterCurrentSave;
+        private float debounceDeadlineUnscaled;
 
         public ProfileApiConfigSO Config => config;
         public PlayerProfileDto LatestProfile { get; private set; }
         public PlayerSaveDto LatestSave { get; private set; }
         public SyncBadgeState CurrentSyncState { get; private set; } = SyncBadgeState.Hidden;
         public string CurrentSyncMessage { get; private set; } = string.Empty;
+        public bool IsSaveDirty => isSaveDirty;
 
         public event Action<SyncBadgeState, string> SyncStatusChanged;
         public event Action<PlayerProfileDto> ProfileUpdated;
@@ -79,6 +84,39 @@ namespace LightSouls.Account
             RunState.RunEnded += HandleRunEnded;
             RunState.SaveRequested += HandleSaveRequested;
             RunState.NewRunStarted += HandleNewRunStarted;
+            RunState.CoinsChanged += HandleLiveProgressCoinsChanged;
+            RunState.InventoryChanged += HandleLiveProgressInventoryChanged;
+        }
+
+        private void Update()
+        {
+            if (isSaveDirty && Time.unscaledTime >= debounceDeadlineUnscaled)
+            {
+                FlushDebouncedSave(flushPlayerPrefsToDisk: true, syncToCloud: true);
+            }
+        }
+
+        private void OnApplicationPause(bool paused)
+        {
+            if (paused)
+            {
+                FlushProgressOnBackground();
+            }
+        }
+
+        private void OnApplicationFocus(bool hasFocus)
+        {
+#if UNITY_IOS || UNITY_ANDROID
+            if (!hasFocus)
+            {
+                FlushProgressOnBackground();
+            }
+#endif
+        }
+
+        private void OnApplicationQuit()
+        {
+            FlushProgressOnBackground();
         }
 
         private void OnDestroy()
@@ -88,6 +126,8 @@ namespace LightSouls.Account
                 RunState.RunEnded -= HandleRunEnded;
                 RunState.SaveRequested -= HandleSaveRequested;
                 RunState.NewRunStarted -= HandleNewRunStarted;
+                RunState.CoinsChanged -= HandleLiveProgressCoinsChanged;
+                RunState.InventoryChanged -= HandleLiveProgressInventoryChanged;
                 Instance = null;
             }
         }
@@ -191,6 +231,8 @@ namespace LightSouls.Account
             saveSyncGeneration++;
             isSyncingStats = false;
             isSyncingSave = false;
+            isSaveDirty = false;
+            pendingResyncAfterCurrentSave = false;
             LatestProfile = null;
             LatestSave = null;
             ledger.ClearSession();
@@ -242,6 +284,66 @@ namespace LightSouls.Account
             RunState.RestoreSavedRun(LatestSave.coins, records);
         }
 
+        private void HandleLiveProgressCoinsChanged(int _)
+        {
+            ScheduleDebouncedAutoSave();
+        }
+
+        private void HandleLiveProgressInventoryChanged()
+        {
+            ScheduleDebouncedAutoSave();
+        }
+
+        private void ScheduleDebouncedAutoSave()
+        {
+            if (RunState.IsApplyingRunLifecycleTransition || !AccountSession.IsLoggedIn)
+            {
+                return;
+            }
+
+            if (!RunState.HasInventorySnapshot && RunState.Coins <= 0)
+            {
+                return;
+            }
+
+            CaptureSnapshotToCache(RunState.Coins, RunState.InventorySlots, flushToDisk: false);
+            isSaveDirty = true;
+            debounceDeadlineUnscaled = Time.unscaledTime + AutoSaveDebounceSeconds;
+        }
+
+        public void FlushProgressOnBackground()
+        {
+            if (!AccountSession.IsLoggedIn)
+            {
+                return;
+            }
+
+            if (isSaveDirty)
+            {
+                FlushDebouncedSave(flushPlayerPrefsToDisk: true, syncToCloud: true);
+            }
+            else if (HasPendingSave(AccountSession.PlayerId))
+            {
+                PlayerPrefs.Save();
+                _ = SyncPendingSaveAsync();
+            }
+        }
+
+        private void FlushDebouncedSave(bool flushPlayerPrefsToDisk, bool syncToCloud)
+        {
+            isSaveDirty = false;
+            if (!AccountSession.IsLoggedIn)
+            {
+                return;
+            }
+
+            CaptureSnapshotToCache(RunState.Coins, RunState.InventorySlots, flushToDisk: flushPlayerPrefsToDisk);
+            if (syncToCloud)
+            {
+                _ = SyncPendingSaveAsync();
+            }
+        }
+
         private void HandleSaveRequested(RunSaveSnapshot snapshot)
         {
             if (!AccountSession.IsLoggedIn)
@@ -249,17 +351,52 @@ namespace LightSouls.Account
                 return;
             }
 
+            isSaveDirty = false;
+            CaptureSnapshotToCache(snapshot.Coins, snapshot.InventorySlots, flushToDisk: true);
+            _ = SyncPendingSaveAsync();
+        }
+
+        private void CaptureSnapshotToCache(int coins, IReadOnlyList<ItemSlotRecord> slots, bool flushToDisk)
+        {
+            int currentVersion = LatestSave != null && LatestSave.playerId == AccountSession.PlayerId
+                ? LatestSave.saveVersion
+                : 0;
+
+            var dto = BuildSaveRequestDto(coins, slots, currentVersion);
+
+            // Cập nhật ngay bản nhớ trong RAM để nếu vào lại Lobby/Game liền ngay sau đó vẫn có đủ đồ/xu mới nhất.
+            LatestSave = new PlayerSaveDto
+            {
+                schemaVersion = 1,
+                playerId = AccountSession.PlayerId,
+                coins = dto.coins,
+                inventorySlots = dto.inventorySlots,
+                hasSave = true,
+                saveVersion = currentVersion,
+                updatedAt = DateTime.UtcNow.ToString("O")
+            };
+            SaveUpdated?.Invoke(LatestSave);
+
+            PersistPendingSave(AccountSession.PlayerId, dto, flushToDisk);
+        }
+
+        private static UpdatePlayerSaveRequestDto BuildSaveRequestDto(
+            int coins,
+            IReadOnlyList<ItemSlotRecord> slots,
+            int saveVersion)
+        {
             var dto = new UpdatePlayerSaveRequestDto
             {
-                coins = Mathf.Max(0, snapshot.Coins),
-                inventorySlots = new List<SaveSlotRecordDto>()
+                coins = Mathf.Max(0, coins),
+                inventorySlots = new List<SaveSlotRecordDto>(),
+                saveVersion = Math.Max(0, saveVersion)
             };
 
-            if (snapshot.InventorySlots != null)
+            if (slots != null)
             {
-                for (int i = 0; i < snapshot.InventorySlots.Count; i++)
+                for (int i = 0; i < slots.Count; i++)
                 {
-                    var s = snapshot.InventorySlots[i];
+                    var s = slots[i];
                     if (!string.IsNullOrEmpty(s.SlotKey) && !string.IsNullOrEmpty(s.ItemId) && s.Count > 0)
                     {
                         dto.inventorySlots.Add(new SaveSlotRecordDto
@@ -272,20 +409,7 @@ namespace LightSouls.Account
                 }
             }
 
-            // Cập nhật ngay bản nhớ trong RAM để nếu vào lại Lobby/Game liền ngay sau đó vẫn có đủ đồ/xu mới nhất.
-            LatestSave = new PlayerSaveDto
-            {
-                schemaVersion = 1,
-                playerId = AccountSession.PlayerId,
-                coins = dto.coins,
-                inventorySlots = dto.inventorySlots,
-                hasSave = true,
-                updatedAt = DateTime.UtcNow.ToString("O")
-            };
-            SaveUpdated?.Invoke(LatestSave);
-
-            PersistPendingSave(AccountSession.PlayerId, dto);
-            _ = SyncPendingSaveAsync();
+            return dto;
         }
 
         public async Task<bool> SyncPendingStatsAsync()
@@ -368,8 +492,14 @@ namespace LightSouls.Account
                 return false;
             }
 
+            if (isSyncingSave)
+            {
+                pendingResyncAfterCurrentSave = true;
+                return false;
+            }
+
             string playerId = AccountSession.PlayerId;
-            if (!TryLoadPendingSave(playerId, out var dto) || isSyncingSave)
+            if (!TryLoadPendingSave(playerId, out var dto))
             {
                 return false;
             }
@@ -381,6 +511,7 @@ namespace LightSouls.Account
                 SetSyncStatus(SyncBadgeState.Saving, "Đang lưu đồ & xu…");
             }
 
+            using var bgGuard = IOSBackgroundTaskGuard.Begin("LightSoulsCloudSave");
             try
             {
                 for (int attempt = 0; attempt < MaxSyncAttempts; attempt++)
@@ -389,6 +520,11 @@ namespace LightSouls.Account
                     {
                         SetSyncStatus(SyncBadgeState.FailedWillRetry, "Chưa lưu được, sẽ thử lại");
                         return false;
+                    }
+
+                    if (LatestSave != null && LatestSave.playerId == playerId)
+                    {
+                        dto.saveVersion = Math.Max(dto.saveVersion, LatestSave.saveVersion);
                     }
 
                     var res = await apiClient.UpdateSaveAsync(AccountSession.AccessToken, dto);
@@ -400,13 +536,28 @@ namespace LightSouls.Account
                     if (res.Success && res.Data != null)
                     {
                         LatestSave = res.Data;
-                        ClearPendingSave(playerId);
+                        if (!pendingResyncAfterCurrentSave)
+                        {
+                            ClearPendingSave(playerId);
+                        }
                         SaveUpdated?.Invoke(LatestSave);
                         if (!isSyncingStats)
                         {
                             SetSyncStatus(SyncBadgeState.Saved, "Đã lưu");
                         }
                         return true;
+                    }
+
+                    if (res.StatusCode == 409 && res.ErrorCode == "SAVE_VERSION_CONFLICT")
+                    {
+                        ClearPendingSave(playerId);
+                        pendingResyncAfterCurrentSave = false;
+                        await RefreshSaveAsync();
+                        if (!isSyncingStats)
+                        {
+                            SetSyncStatus(SyncBadgeState.Saved, "Đã đồng bộ bản lưu mới hơn");
+                        }
+                        return false;
                     }
 
                     if (res.StatusCode == 401)
@@ -434,6 +585,11 @@ namespace LightSouls.Account
             finally
             {
                 isSyncingSave = false;
+                if (pendingResyncAfterCurrentSave && AccountSession.IsLoggedIn)
+                {
+                    pendingResyncAfterCurrentSave = false;
+                    _ = SyncPendingSaveAsync();
+                }
             }
         }
 
@@ -442,11 +598,14 @@ namespace LightSouls.Account
             return !string.IsNullOrEmpty(playerId) && PlayerPrefs.HasKey(PendingSavePrefPrefix + playerId);
         }
 
-        private static void PersistPendingSave(string playerId, UpdatePlayerSaveRequestDto dto)
+        private static void PersistPendingSave(string playerId, UpdatePlayerSaveRequestDto dto, bool flushToDisk = true)
         {
             if (string.IsNullOrEmpty(playerId) || dto == null) return;
             PlayerPrefs.SetString(PendingSavePrefPrefix + playerId, JsonUtility.ToJson(dto));
-            PlayerPrefs.Save();
+            if (flushToDisk)
+            {
+                PlayerPrefs.Save();
+            }
         }
 
         private static bool TryLoadPendingSave(string playerId, out UpdatePlayerSaveRequestDto dto)

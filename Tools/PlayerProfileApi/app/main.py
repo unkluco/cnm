@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 
 from app.adafruit import AdafruitError, AdafruitIOClient
 from app.config import Settings, get_settings
-from app.database import DuplicateUsernameError, PlayerDatabase, PlayerRecord
+from app.database import DuplicateUsernameError, PlayerDatabase, PlayerRecord, SaveVersionConflictError
 from app.logging_utils import configure_logging
 from app.rate_limit import LoginRateLimiter
 from app.schemas import (
@@ -391,6 +391,7 @@ def create_app(
                 coins=0,
                 inventorySlots=[],
                 hasSave=False,
+                saveVersion=0,
                 updatedAt=None,
             )
 
@@ -401,6 +402,7 @@ def create_app(
             coins=saved.coins,
             inventorySlots=parsed_slots,
             hasSave=True,
+            saveVersion=saved.save_version,
             updatedAt=saved.updated_at,
         )
 
@@ -411,16 +413,27 @@ def create_app(
         container: AppStateContainer = Depends(get_container),
     ) -> PlayerSaveResponse:
         slot_dicts = [slot.model_dump() for slot in request_body.inventorySlots]
-        saved = container.db.upsert_player_save(
-            player_id=player.player_id,
-            coins=request_body.coins,
-            inventory_slots=slot_dicts,
-        )
+        try:
+            saved = container.db.upsert_player_save(
+                player_id=player.player_id,
+                coins=request_body.coins,
+                inventory_slots=slot_dicts,
+                expected_version=request_body.saveVersion,
+            )
+        except SaveVersionConflictError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_409_CONFLICT,
+                code="SAVE_VERSION_CONFLICT",
+                message=f"Server has newer save (v{exc.current_version}). Refresh /me/save first.",
+                retryable=False,
+            )
+
         container.logger.info(
-            "Saved inventory & coins for playerId=%s (coins=%s, slots=%s)",
+            "Saved inventory & coins for playerId=%s (coins=%s, slots=%s, v=%s)",
             player.player_id,
             saved.coins,
             len(slot_dicts),
+            saved.save_version,
         )
         return PlayerSaveResponse(
             schemaVersion=SCHEMA_VERSION,
@@ -428,6 +441,7 @@ def create_app(
             coins=saved.coins,
             inventorySlots=request_body.inventorySlots,
             hasSave=True,
+            saveVersion=saved.save_version,
             updatedAt=saved.updated_at,
         )
 

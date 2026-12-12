@@ -37,6 +37,8 @@ namespace LightSouls.Account
                     return "Máy chủ chưa cấu hình đúng khóa Adafruit IO.";
                 case "HTTP_422":
                     return "Dữ liệu nhập không hợp lệ. Vui lòng kiểm tra lại.";
+                case "SAVE_VERSION_CONFLICT":
+                    return "Máy chủ đã có bản lưu mới hơn, đang đồng bộ lại tiến trình.";
                 case "CONFIG_MISSING":
                     return "Thiếu cấu hình ProfileApiConfig.";
                 default:

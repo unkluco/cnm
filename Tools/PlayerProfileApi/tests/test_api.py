@@ -431,12 +431,31 @@ def test_player_save_coins_items_materials_and_isolation(tmp_path: Path) -> None
         assert put_a.json()["hasSave"] is True
         assert put_a.json()["playerId"] == reg_a["playerId"]
         assert put_a.json()["coins"] == 350
+        assert put_a.json()["saveVersion"] == 1
         assert len(put_a.json()["inventorySlots"]) == 3
+
+        # Gửi với saveVersion=1 -> tăng lên v2; gửi bản cũ saveVersion=0 -> bị chặn 409 SAVE_VERSION_CONFLICT
+        put_a_v2 = client1.put(
+            "/me/save",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"coins": 410, "inventorySlots": payload_a["inventorySlots"], "saveVersion": 1},
+        )
+        assert put_a_v2.status_code == 200
+        assert put_a_v2.json()["saveVersion"] == 2
+
+        stale_put = client1.put(
+            "/me/save",
+            headers={"Authorization": f"Bearer {tok_a}"},
+            json={"coins": 10, "inventorySlots": [], "saveVersion": 0},
+        )
+        assert stale_put.status_code == 409
+        assert stale_put.json()["error"]["code"] == "SAVE_VERSION_CONFLICT"
 
         # Tài khoản B không bị ảnh hưởng
         get_b = client1.get("/me/save", headers={"Authorization": f"Bearer {tok_b}"})
         assert get_b.status_code == 200
         assert get_b.json()["hasSave"] is False
+        assert get_b.json()["saveVersion"] == 0
 
         # Xu âm bị từ chối 422
         bad_save = client1.put(
@@ -446,13 +465,14 @@ def test_player_save_coins_items_materials_and_isolation(tmp_path: Path) -> None
         )
         assert bad_save.status_code == 422
 
-    # Giả lập tạo lại container gắn cùng SQLite DB -> vẫn tải lại đúng xu, đồ và nguyên liệu
+    # Giả lập tạo lại container gắn cùng SQLite DB -> vẫn tải lại đúng xu, đồ, nguyên liệu và saveVersion
     app2, _, _ = build_test_app(tmp_path, transport=transport)
     with TestClient(app2) as client2:
         tok_a2 = client2.post("/auth/login", json={"username": "crafter_a", "password": "Password123!"}).json()["accessToken"]
         reloaded = client2.get("/me/save", headers={"Authorization": f"Bearer {tok_a2}"})
         assert reloaded.status_code == 200
         assert reloaded.json()["hasSave"] is True
-        assert reloaded.json()["coins"] == 350
+        assert reloaded.json()["coins"] == 410
+        assert reloaded.json()["saveVersion"] == 2
         assert reloaded.json()["inventorySlots"] == payload_a["inventorySlots"]
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography.X509Certificates;
 using LightSouls.Account;
+using LightSouls.Account.Editor;
 using LightSouls.Account.UI;
 using LightSouls.Common;
 using NUnit.Framework;
@@ -241,6 +242,62 @@ namespace LightSouls.Account.Tests
             finally
             {
                 RunState.SaveRequested -= OnSave;
+            }
+        }
+
+        [Test]
+        public void RunState_LifecycleFlags_SuppressAutosaveDuringResetAndRestore()
+        {
+            bool sawInventoryChange = false;
+            bool transitionFlagDuringChange = false;
+
+            void OnInv()
+            {
+                sawInventoryChange = true;
+                transitionFlagDuringChange = RunState.IsApplyingRunLifecycleTransition;
+            }
+
+            RunState.InventoryChanged += OnInv;
+            try
+            {
+                RunState.SaveInventory(new[] { new ItemSlotRecord("hotbar/0", "weapon.iron_sword", 1) });
+                Assert.IsTrue(sawInventoryChange);
+                Assert.IsFalse(transitionFlagDuringChange);
+
+                sawInventoryChange = false;
+                RunState.RestoreSavedRun(99, new[] { new ItemSlotRecord("material/material.wood", "material.wood", 4) });
+                Assert.IsTrue(sawInventoryChange);
+                Assert.IsTrue(transitionFlagDuringChange);
+                Assert.IsFalse(RunState.IsApplyingRunLifecycleTransition);
+            }
+            finally
+            {
+                RunState.InventoryChanged -= OnInv;
+            }
+        }
+
+        [Test]
+        public void IOSInfoPlistPostprocessor_AddsCameraUsageWithoutWeakeningAts()
+        {
+            string tempPlist = Path.Combine(Path.GetTempPath(), $"Info_{Guid.NewGuid():N}.plist");
+            File.WriteAllText(tempPlist,
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+                "<plist version=\"1.0\"><dict><key>CFBundleName</key><string>Light Souls</string></dict></plist>");
+
+            try
+            {
+                IOSInfoPlistPostprocessor.PatchInfoPlist(tempPlist, "Camera AR Test");
+                string updated = File.ReadAllText(tempPlist);
+                StringAssert.Contains("NSCameraUsageDescription", updated);
+                StringAssert.Contains("Camera AR Test", updated);
+                StringAssert.Contains("ITSAppUsesNonExemptEncryption", updated);
+                StringAssert.DoesNotContain("NSAllowsArbitraryLoads", updated);
+                StringAssert.DoesNotContain("[]>", updated);
+            }
+            finally
+            {
+                if (File.Exists(tempPlist)) File.Delete(tempPlist);
             }
         }
     }
