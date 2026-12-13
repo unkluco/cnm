@@ -76,6 +76,7 @@ namespace LightSouls.AR
             {
                 anchorRig.OnArenaPlaced += HandleArenaPlaced;
                 anchorRig.OnReanchorRequested += HandleReanchorRequested;
+                anchorRig.OnManipulationModeChanged += HandleManipulationModeChanged;
             }
             if (enemySpawner != null)
             {
@@ -106,6 +107,7 @@ namespace LightSouls.AR
             {
                 anchorRig.OnArenaPlaced -= HandleArenaPlaced;
                 anchorRig.OnReanchorRequested -= HandleReanchorRequested;
+                anchorRig.OnManipulationModeChanged -= HandleManipulationModeChanged;
             }
             if (enemySpawner != null)
             {
@@ -146,9 +148,28 @@ namespace LightSouls.AR
 
         private void HandleReanchorRequested()
         {
+            if (touchControlsRoot != null)
+            {
+                touchControlsRoot.SetActive(false);
+            }
             if (player != null)
             {
                 player.SetInputActive(false);
+            }
+        }
+
+        private void HandleManipulationModeChanged(bool adjusting)
+        {
+            if (touchControlsRoot != null)
+            {
+                touchControlsRoot.SetActive(!adjusting && anchorRig != null && anchorRig.IsPlaced);
+            }
+
+            if (player != null && !player.IsDead)
+            {
+                bool paused = pauseMenu != null && Time.timeScale <= 0f;
+                bool bagOpen = backpack != null && backpack.IsOpen;
+                player.SetInputActive(!adjusting && !paused && !bagOpen);
             }
         }
 

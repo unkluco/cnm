@@ -22,8 +22,12 @@ namespace LightSouls.AR
         private Canvas canvas;
         private Text statusLabel;
         private Text modeButtonLabel;
+        private Text adjustButtonLabel;
         private Text telemetryLabel;
         private GameObject placeCtaButton;
+        private Button placeCtaButtonComp;
+        private Text placeCtaLabel;
+        private GameObject manipulationToolbar;
         private GameObject telemetryPanel;
         private bool showTelemetry;
 
@@ -45,11 +49,45 @@ namespace LightSouls.AR
             {
                 bool shouldShow = !anchorRig.IsPlaced;
                 if (placeCtaButton.activeSelf != shouldShow) placeCtaButton.SetActive(shouldShow);
+
+                if (shouldShow && placeCtaLabel != null && placeCtaButtonComp != null)
+                {
+                    if (anchorRig.Mode == ARTrackingMode.ARCore && !anchorRig.HasValidReticleTarget)
+                    {
+                        placeCtaButtonComp.interactable = false;
+                        placeCtaLabel.text = "ĐANG QUÉT MẶT BÀN...";
+                    }
+                    else if (anchorRig.Mode == ARTrackingMode.ARCore && anchorRig.CurrentReticleSurfaceLevel == TabletopSurfaceLevel.LowFloor)
+                    {
+                        placeCtaButtonComp.interactable = true;
+                        placeCtaLabel.text = "ĐẶT TẠI VÒNG NGẮM (MẶT SÀN)";
+                    }
+                    else
+                    {
+                        placeCtaButtonComp.interactable = true;
+                        placeCtaLabel.text = "ĐẶT TẠI VÒNG NGẮM (MẶT BÀN)";
+                    }
+                }
             }
 
             if (modeButtonLabel != null && bootstrap != null)
             {
                 modeButtonLabel.text = bootstrap.IsBossMode ? "Chế độ: Boss" : "Chế độ: Quái";
+            }
+
+            if (adjustButtonLabel != null)
+            {
+                adjustButtonLabel.transform.parent.gameObject.SetActive(anchorRig.IsPlaced);
+                adjustButtonLabel.text = anchorRig.IsManipulationMode ? "Khóa AR" : "Chỉnh AR";
+            }
+
+            if (manipulationToolbar != null)
+            {
+                bool showManip = anchorRig.IsPlaced && anchorRig.IsManipulationMode;
+                if (manipulationToolbar.activeSelf != showManip)
+                {
+                    manipulationToolbar.SetActive(showManip);
+                }
             }
 
             if (showTelemetry && telemetryLabel != null)
@@ -72,8 +110,8 @@ namespace LightSouls.AR
             }
 
             telemetryLabel.text =
-                $"FPS: {fps:0.0}   |   AR: {modeName}   |   Session: {ARSession.state}   |   Anchor: {(anchorRig.HasActiveAnchor ? "OK" : "NULL")}\n" +
-                $"Mặt phẳng: {anchorRig.DetectedPlaneCount} ({plane.x:0.00}×{plane.y:0.00}m)   |   Scale: {anchorRig.CurrentOriginScale:0.0}x\n" +
+                $"FPS: {fps:0.0}   |   AR: {modeName}   |   Session: {ARSession.state}   |   Anchor: {(anchorRig.HasActiveAnchor ? $"OK ({anchorRig.ActiveAnchorTrackingState})" : "NULL")}\n" +
+                $"Mặt phẳng: {anchorRig.DetectedPlaneCount} ({plane.x:0.00}×{plane.y:0.00}m)   |   Scale: {anchorRig.CurrentOriginScale:0.0}x   |   Yaw: {anchorRig.UserYawOffsetDegrees:0}°\n" +
                 $"Đấu trường: {(bootstrap != null ? bootstrap.ActiveArenaLabel : "-")}   |   Địch: {(bootstrap != null ? bootstrap.AliveEnemyCount : 0)}\n" +
                 $"DL Backend: {(bootstrap != null ? bootstrap.ActiveRuneBackend.ToString() : "-")}   |   Rune: {runeInfo}";
         }
@@ -112,7 +150,7 @@ namespace LightSouls.AR
             var barRect = (RectTransform)barGo.transform;
             barRect.anchorMin = barRect.anchorMax = barRect.pivot = new Vector2(1f, 1f);
             barRect.anchoredPosition = new Vector2(-178f, -20f);
-            barRect.sizeDelta = new Vector2(820f, 96f);
+            barRect.sizeDelta = new Vector2(960f, 96f);
 
             var layout = barGo.GetComponent<HorizontalLayoutGroup>();
             layout.spacing = 10f;
@@ -120,19 +158,44 @@ namespace LightSouls.AR
             layout.childForceExpandWidth = false;
             layout.childForceExpandHeight = true;
 
-            CreateButton(barRect, "Đặt lại AR", 150f, DarkFantasyTheme.Action, () => anchorRig?.Reanchor());
+            adjustButtonLabel = CreateButton(barRect, "Chỉnh AR", 130f, DarkFantasyTheme.Selected, () => anchorRig?.ToggleManipulationMode());
+            CreateButton(barRect, "Đặt lại AR", 145f, DarkFantasyTheme.Action, () => anchorRig?.Reanchor());
             CreateButton(barRect, "−", 96f, DarkFantasyTheme.Slot, () => anchorRig?.AdjustScale(-0.15f));
             CreateButton(barRect, "+", 96f, DarkFantasyTheme.Slot, () => anchorRig?.AdjustScale(0.15f));
-            modeButtonLabel = CreateButton(barRect, "Chế độ: Boss", 175f, DarkFantasyTheme.Selected, () => bootstrap?.ToggleEncounterMode());
-            CreateButton(barRect, "Thông số", 135f, DarkFantasyTheme.Panel, ToggleTelemetry);
-            CreateButton(barRect, "Menu", 110f, DarkFantasyTheme.Danger, () => bootstrap?.ReturnToMainMenu());
+            modeButtonLabel = CreateButton(barRect, "Chế độ: Boss", 170f, DarkFantasyTheme.Selected, () => bootstrap?.ToggleEncounterMode());
+            CreateButton(barRect, "Thông số", 130f, DarkFantasyTheme.Panel, ToggleTelemetry);
+            CreateButton(barRect, "Menu", 105f, DarkFantasyTheme.Danger, () => bootstrap?.ReturnToMainMenu());
+
+            // Thanh công cụ Di chuyển / Xoay / Thu phóng chủ động (chỉ bật khi người chơi bấm Chỉnh AR)
+            var manipGo = new GameObject("AR_ManipulationToolbar", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            manipGo.transform.SetParent(safeRect, false);
+            var manipRect = (RectTransform)manipGo.transform;
+            manipRect.anchorMin = manipRect.anchorMax = new Vector2(0.5f, 0f);
+            manipRect.pivot = new Vector2(0.5f, 0f);
+            manipRect.anchoredPosition = new Vector2(0f, 150f);
+            manipRect.sizeDelta = new Vector2(920f, 96f);
+
+            var manipLayout = manipGo.GetComponent<HorizontalLayoutGroup>();
+            manipLayout.spacing = 12f;
+            manipLayout.childAlignment = TextAnchor.MiddleCenter;
+            manipLayout.childForceExpandWidth = false;
+            manipLayout.childForceExpandHeight = true;
+
+            CreateButton(manipRect, "Xoay -15°", 150f, DarkFantasyTheme.Slot, () => anchorRig?.RotateArena(-15f));
+            CreateButton(manipRect, "Xoay +15°", 150f, DarkFantasyTheme.Slot, () => anchorRig?.RotateArena(15f));
+            CreateButton(manipRect, "Thu nhỏ −", 145f, DarkFantasyTheme.Slot, () => anchorRig?.AdjustScale(-0.15f));
+            CreateButton(manipRect, "Phóng to +", 145f, DarkFantasyTheme.Slot, () => anchorRig?.AdjustScale(0.15f));
+            CreateButton(manipRect, "Khóa vị trí", 175f, DarkFantasyTheme.Success, () => anchorRig?.SetManipulationMode(false));
+            manipulationToolbar = manipGo;
+            manipulationToolbar.SetActive(false);
 
             // Nút CTA lớn chính giữa đáy khi đang quét bàn
-            var ctaBtn = CreateStandaloneButton(safeRect, "Button_PlaceArena", "ĐẶT ĐẤU TRƯỜNG LÊN BÀN", new Vector2(0f, 160f), new Vector2(460f, 108f), DarkFantasyTheme.Success, () => anchorRig?.PlaceAtBestSurfaceOrCenter());
+            var ctaBtn = CreateStandaloneButton(safeRect, "Button_PlaceArena", "ĐẶT TẠI VÒNG NGẮM (MẶT BÀN)", new Vector2(0f, 160f), new Vector2(520f, 108f), DarkFantasyTheme.Success, () => anchorRig?.PlaceAtBestSurfaceOrCenter(), out placeCtaLabel);
             var ctaRect = (RectTransform)ctaBtn.transform;
             ctaRect.anchorMin = ctaRect.anchorMax = new Vector2(0.5f, 0f);
             ctaRect.pivot = new Vector2(0.5f, 0f);
             placeCtaButton = ctaBtn;
+            placeCtaButtonComp = ctaBtn.GetComponent<Button>();
 
             // Bảng thông số benchmark (ẩn mặc định)
             var telImg = DarkVitalityBar.Image(safeRect, "AR_TelemetryPanel", new Vector2(0f, -190f), new Vector2(820f, 148f), DarkFantasyTheme.Ink);
@@ -168,7 +231,7 @@ namespace LightSouls.AR
             return DarkVitalityBar.Label(go.transform, "Label", text, Vector2.zero, new Vector2(width - 14f, 80f), 22, DarkFantasyTheme.Ivory, TextAnchor.MiddleCenter, true);
         }
 
-        private static GameObject CreateStandaloneButton(RectTransform parent, string name, string text, Vector2 pos, Vector2 size, Color tint, UnityEngine.Events.UnityAction onClick)
+        private static GameObject CreateStandaloneButton(RectTransform parent, string name, string text, Vector2 pos, Vector2 size, Color tint, UnityEngine.Events.UnityAction onClick, out Text label)
         {
             var go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(Button));
             go.transform.SetParent(parent, false);
@@ -183,7 +246,7 @@ namespace LightSouls.AR
             DarkFantasyTheme.FrameButton(btn, tint);
             btn.onClick.AddListener(onClick);
 
-            DarkVitalityBar.Label(go.transform, "Label", text, Vector2.zero, size - new Vector2(24f, 16f), 26, DarkFantasyTheme.Ivory, TextAnchor.MiddleCenter, true);
+            label = DarkVitalityBar.Label(go.transform, "Label", text, Vector2.zero, size - new Vector2(24f, 16f), 25, DarkFantasyTheme.Ivory, TextAnchor.MiddleCenter, true);
             return go;
         }
     }

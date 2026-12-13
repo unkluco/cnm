@@ -53,3 +53,19 @@ Một số biến thể khu vực của **Redmi Note 14 Pro+** chưa được Go
 5. Nếu muốn dựng lại scene/cấu hình XR hoặc build lại APK trong Unity Editor:
    - Menu **Light Souls > AR > Build AR Arena & Configure Android**
    - Menu **Light Souls > AR > Build Android APK**
+
+---
+
+## 5. Hỗ trợ iOS ARKit (`iPhone 13 Pro` / iOS 15+) & Vòng tròn ngắm Tabletop
+
+1. **Khác biệt `TrackingOriginMode` giữa Android ARCore và iOS ARKit:**
+   - `com.unity.xr.arkit` (`6.7.1`) luôn báo `TrackingOriginModeFlags.Device`. Nếu `XROrigin.CameraYOffset` giữ giá trị mặc định `1.1176m`, `XROrigin` sẽ dịch cả `Camera Offset` lẫn `TrackablesParent` lên `(0, +1.1176, 0)` khiến đấu trường tại `(0,0,0)` bị tụt xuống `1.12m` (rớt xuống sàn) và xuất hiện độ trôi thị sai (parallax lever arm) khi di chuyển iPhone.
+   - Đã đặt cứng `XROrigin.CameraYOffset = 0` trong `ARArena.unity`, `ARArenaBuilder.cs`, `ARTabletopAnchorRig.Awake()`, đồng thời dùng `ARTabletopMath.ComputeAlignedOriginPoseFromTrackables(...)` cộng bù chính xác `TrackablesParent.localPosition/localRotation`.
+2. **Vòng tròn ngắm 3D (`AR_PlacementReticle`) & Chấm điểm ưu tiên mặt bàn cao:**
+   - Trước khi đặt, vòng tròn ngắm 3D hiển thị trực tiếp trên mặt phẳng với bán kính ngoài khớp 100% đường kính thực tế của đấu trường:
+     - **Xanh ngọc + Vàng kim:** Đang ngắm trúng mặt bàn cao / mặt phẳng hợp lệ.
+     - **Cam cảnh báo:** Đang ngắm xuống mặt sàn thấp bên dưới.
+   - `ARTabletopMath.SelectBestTabletopCandidate` ưu tiên mặt phẳng **cao hơn**, **gần camera hơn** và **gần tâm ngắm nhất** thay vì chọn diện tích lớn nhất.
+3. **Thao tác chủ động sau khi đặt (`Chỉnh AR`) & Phục hồi mất dấu:**
+   - Bấm **`Chỉnh AR`** trên thanh góc phải để tạm khóa điều khiển chiến đấu và mở thanh công cụ chỉnh: **kéo 1 ngón** để trượt đấu trường tới vị trí mới trên mặt bàn (tự gắn lại `ARAnchor` 6DoF khi thả tay), **chụm/xoay 2 ngón** hoặc bấm **`Xoay ±15°` / `Thu nhỏ −` / `Phóng to +`**, rồi bấm **`Khóa vị trí`**.
+   - Khi `ARSession` tạm mất dấu (`TrackingState.None` / `SessionInitializing`), hệ thống đóng băng tại tọa độ neo hợp lệ cuối cùng (không trôi theo camera) và tự gắn lại `ARAnchor` khi `SessionTracking` khôi phục.

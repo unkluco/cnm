@@ -502,6 +502,10 @@ namespace LightSouls.Game
 
             RunState.AddCoins(coinsPerClearedRoom);
             RunState.RecordCombatClear();
+            if (defeatedBoss.HasValue)
+            {
+                RunState.RecordBossDefeat();
+            }
         }
 
         private void HandlePlayerDied(IDamageable _)
@@ -556,9 +560,13 @@ namespace LightSouls.Game
 
             if (resultScreen == null)
             {
+                RunState.EndRun(RunEndReason.Defeat);
+                RunState.RequestCloudSave();
                 return;
             }
 
+            RunState.EndRun(RunEndReason.Defeat);
+            RunState.RequestCloudSave();
             resultScreen.ShowDefeat();
         }
     }

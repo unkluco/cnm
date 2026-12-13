@@ -166,15 +166,56 @@ Lưu thống kê tích lũy của tài khoản đang đăng nhập lên Adafruit
 
 **Response `200 OK`:** Trả về đúng cấu trúc `PlayerProfileResponse` như `GET /me/profile` sau khi Adafruit IO đã xác nhận lưu thành công.
 
+### 3.6. `GET /me/save` (SQLite)
+Tải trạng thái tiền xu, các món đồ (`hotbar`, `backpack`, `equip`) và túi nguyên liệu chế tạo (`material/...`) mới nhất đã lưu trong SQLite (`player_saves`) của tài khoản đang đăng nhập.
+
+**Response `200 OK`:**
+```json
+{
+  "schemaVersion": 1,
+  "playerId": "player-3a7f9c12e04b81d5",
+  "coins": 350,
+  "inventorySlots": [
+    { "slotKey": "hotbar/0", "itemId": "weapon.iron_sword", "count": 1 },
+    { "slotKey": "equip/armor", "itemId": "armor.leather_vest", "count": 1 },
+    { "slotKey": "material/material.iron_shard", "itemId": "material.iron_shard", "count": 7 }
+  ],
+  "hasSave": true,
+  "saveVersion": 1,
+  "updatedAt": "2026-12-11T10:35:00+00:00"
+}
+```
+*(Tài khoản mới chưa từng lưu trả về `"hasSave": false`, `"saveVersion": 0`, `"coins": 0`, `"inventorySlots": []`.)*
+
+### 3.7. `PUT /me/save` (SQLite)
+Lưu tiền xu, toàn bộ vật phẩm và nguyên liệu chế tạo hiện tại vào bảng `player_saves` trong SQLite theo `player_id` từ Bearer token (không tốn quota Adafruit IO). Trường `saveVersion` (tùy chọn) dùng để chống ghi đè ngược khi có request cũ đến trễ; nếu máy chủ đang giữ phiên bản mới hơn sẽ trả `409 SAVE_VERSION_CONFLICT`.
+
+**Request:**
+```json
+{
+  "coins": 350,
+  "inventorySlots": [
+    { "slotKey": "hotbar/0", "itemId": "weapon.iron_sword", "count": 1 },
+    { "slotKey": "equip/armor", "itemId": "armor.leather_vest", "count": 1 },
+    { "slotKey": "material/material.iron_shard", "itemId": "material.iron_shard", "count": 7 }
+  ],
+  "saveVersion": 1
+}
+```
+
+**Response `200 OK`:** Trả về cấu trúc `PlayerSaveResponse` với `saveVersion` đã tăng lên `+1`.
+
 ---
 
 ## 4. Tích hợp với `RunState` trong Unity
 
-Khi ghép màn hình Hồ sơ vào Unity (ở luồng kết thúc lượt chơi):
-- Số hầm ngục đã vào lấy từ `RunState.DungeonsEntered`.
-- Số phòng chiến đấu đã dọn lấy từ `RunState.CombatRoomsCleared`.
-- Số lượt đã kết thúc (`runsCompleted`) và boss đã hạ (`bossesDefeated`) cộng dồn vào bộ đếm tích lũy của người chơi trước khi gọi `PUT /me/stats`.
-- Không ghi cứng URL hay token trong code C#; cấu hình Base URL qua cấu hình runtime/ScriptableObject để dễ trỏ tới `https://<server>:8443` hoặc `http://localhost:8000` khi thử Editor.
+Luồng tích hợp chạy qua `LightSouls.Account.AccountService` lắng nghe sự kiện `RunState.RunEnded(RunSummary)`:
+- Số hầm ngục đã vào lấy từ `RunState.DungeonsEntered` (ghi bởi `RunState.RecordDungeonEntry()`).
+- Số phòng chiến đấu đã dọn lấy từ `RunState.CombatRoomsCleared` (ghi bởi `RunState.RecordCombatClear()`).
+- Số boss đã hạ lấy từ `RunState.BossesDefeated` (ghi bởi `RunState.RecordBossDefeat()` trong `GameBootstrap.HandleWaveDefeated`).
+- Khi thua (`GameBootstrap.FinishGameDefeat`) hoặc thoát về menu chính giữa lượt (`SceneLoader.LoadMainMenu`), hệ thống gọi `RunState.EndRun(RunEndReason)`. `RunState.EndRun` chụp `RunSummary`, bỏ qua nếu `DungeonsEntered == 0`, và chỉ phát `RunEnded` đúng một lần mỗi lượt.
+- `RunStatsLedger` tính tổng mục tiêu (`baseline + số liệu của lượt`, `runsCompleted + 1`) và `AccountService` gửi `PUT /me/stats` một lần khi hết lượt.
+- Không ghi cứng URL hay token trong code C#; cấu hình `baseUrl` qua `ProfileApiConfigSO` (`Assets/ScriptableObjects/Account/Resources/ProfileApiConfig.asset`).
 
 ---
 
@@ -198,6 +239,7 @@ Mọi lỗi đều trả về JSON thống nhất để Unity parse được qua
 | `401` | `INVALID_CREDENTIALS` | `false` | Sai tên đăng nhập hoặc mật khẩu (thông báo chung). |
 | `401` | `MISSING_BEARER_TOKEN` / `INVALID_TOKEN` / `TOKEN_EXPIRED` | `false` | Thiếu token, token sai hoặc token đã hết hạn (cần đăng nhập lại). |
 | `409` | `USERNAME_TAKEN` | `false` | Tên đăng nhập đã tồn tại khi gọi `/auth/register`. |
+| `409` | `SAVE_VERSION_CONFLICT` | `false` | Bản lưu gửi lên có `saveVersion` cũ hơn bản đang lưu trên SQLite; client cần tải lại `GET /me/save`. |
 | `422` | `HTTP_422` | `false` | Dữ liệu không hợp lệ (số âm, sai kiểu số nguyên, thiếu trường, mật khẩu < 8 ký tự). |
 | `429` | `TOO_MANY_LOGIN_ATTEMPTS` | `true` | Đăng nhập sai quá số lần quy định; xem header `Retry-After`. |
 | `429` | `ADAFRUIT_RATE_LIMITED` | `true` | Vượt giới hạn lượt gọi Adafruit IO; Unity nên thử lại sau ít giây. |

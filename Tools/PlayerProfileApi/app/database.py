@@ -1,12 +1,21 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
-from typing import Optional
+from typing import Any, Optional
 
 
 class DuplicateUsernameError(Exception):
     """Phát sinh khi tên đăng nhập đã tồn tại."""
+
+
+class SaveVersionConflictError(Exception):
+    """Phát sinh khi bản lưu gửi lên cũ hơn phiên bản đang lưu trên máy chủ."""
+
+    def __init__(self, current_version: int) -> None:
+        super().__init__(f"Save version conflict (server at v{current_version}).")
+        self.current_version = current_version
 
 
 @dataclass(frozen=True)
@@ -19,6 +28,17 @@ class PlayerRecord:
     password_hash: str
     feed_key: str
     created_at: str
+
+
+@dataclass(frozen=True)
+class PlayerSaveRecord:
+    """Bản lưu trạng thái xu, túi đồ và nguyên liệu của người chơi trong SQLite."""
+
+    player_id: str
+    coins: int
+    inventory_slots: list[dict[str, Any]]
+    updated_at: str
+    save_version: int = 0
 
 
 class PlayerDatabase:
@@ -53,6 +73,21 @@ class PlayerDatabase:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS player_saves (
+                    player_id TEXT PRIMARY KEY,
+                    coins INTEGER NOT NULL DEFAULT 0,
+                    inventory_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL,
+                    save_version INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(player_saves);").fetchall()}
+            if "save_version" not in cols:
+                conn.execute("ALTER TABLE player_saves ADD COLUMN save_version INTEGER NOT NULL DEFAULT 0;")
             conn.commit()
 
     def create_player(
@@ -126,6 +161,83 @@ class PlayerDatabase:
                 (player_id,),
             ).fetchone()
         return self._row_to_record(row)
+
+    def get_player_save(self, player_id: str) -> Optional[PlayerSaveRecord]:
+        """Lấy bản lưu xu, vật phẩm và nguyên liệu mới nhất theo player_id."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT player_id, coins, inventory_json, updated_at, save_version
+                FROM player_saves
+                WHERE player_id = ?;
+                """,
+                (player_id,),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        try:
+            slots = json.loads(row["inventory_json"])
+            if not isinstance(slots, list):
+                slots = []
+        except json.JSONDecodeError:
+            slots = []
+
+        return PlayerSaveRecord(
+            player_id=row["player_id"],
+            coins=max(0, int(row["coins"])),
+            inventory_slots=slots,
+            updated_at=row["updated_at"],
+            save_version=max(0, int(row["save_version"])),
+        )
+
+    def upsert_player_save(
+        self,
+        player_id: str,
+        coins: int,
+        inventory_slots: list[dict[str, Any]],
+        expected_version: Optional[int] = None,
+    ) -> PlayerSaveRecord:
+        """Lưu hoặc cập nhật xu, món đồ và nguyên liệu vào SQLite, chống ghi đè bản cũ hơn."""
+        safe_coins = max(0, int(coins))
+        updated_at = datetime.now(timezone.utc).isoformat()
+        serialized_slots = json.dumps(inventory_slots, separators=(",", ":"), ensure_ascii=False)
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                "SELECT save_version FROM player_saves WHERE player_id = ?;",
+                (player_id,),
+            ).fetchone()
+            current_version = max(0, int(existing["save_version"])) if existing is not None else 0
+
+            if expected_version is not None and current_version > expected_version:
+                conn.rollback()
+                raise SaveVersionConflictError(current_version)
+
+            next_version = max(current_version, expected_version or 0) + 1
+            conn.execute(
+                """
+                INSERT INTO player_saves (player_id, coins, inventory_json, updated_at, save_version)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(player_id) DO UPDATE SET
+                    coins = excluded.coins,
+                    inventory_json = excluded.inventory_json,
+                    updated_at = excluded.updated_at,
+                    save_version = excluded.save_version;
+                """,
+                (player_id, safe_coins, serialized_slots, updated_at, next_version),
+            )
+            conn.commit()
+
+        return PlayerSaveRecord(
+            player_id=player_id,
+            coins=safe_coins,
+            inventory_slots=inventory_slots,
+            updated_at=updated_at,
+            save_version=next_version,
+        )
 
     @staticmethod
     def _row_to_record(row: Optional[sqlite3.Row]) -> Optional[PlayerRecord]:

@@ -54,6 +54,7 @@ Assets/Scripts/
   Common/          LightSouls.Common          — interface, struct, enum dùng chung
   MapGeneration/   LightSouls.MapGeneration   — sinh màn (Đạt)
   Combat/          LightSouls.Combat          — nhân vật, quái, vũ khí, túi đồ, vật phẩm (Khải)
+  Account/         LightSouls.Account         — tài khoản, đăng nhập, hồ sơ cloud (Khải)
   Lobby/           LightSouls.Lobby           — sảnh: cửa hàng, chọn ngục (Đạt)
   UI/              LightSouls.UI              — menu, HUD (Kiệt)
   Game/            LightSouls.Game            — lắp ráp các hệ thống trong Scene Game (Kiệt)
@@ -61,7 +62,7 @@ Assets/Scripts/
 
 - Mỗi thư mục có một assembly definition (`.asmdef`) cùng tên với namespace.
 - **Quy tắc tham chiếu:**
-  - `MapGeneration`, `Combat`, `UI` chỉ được tham chiếu `Common`, không tham chiếu lẫn nhau.
+  - `MapGeneration`, `Combat`, `Account`, `UI` chỉ được tham chiếu `Common`, không tham chiếu lẫn nhau.
   - `Lobby` được tham chiếu `Common` và `MapGeneration` (để đọc danh sách ngục), không tham chiếu `Combat` hay `UI`. Cửa hàng làm việc với vật phẩm qua `ItemDefinitionSO` và `IInventory` trong `Common`.
   - Chỉ nhóm trưởng sửa `Common`. Cần thêm hay đổi gì trong đó thì nhắn nhóm trưởng; đừng tự sửa trong nhánh tính năng, vì `Common` được mọi người dùng nên rất dễ xung đột.
   - Chỉ `Game` được tham chiếu tất cả. Script `GameBootstrap` trong Scene `Game` là nơi duy nhất nối các hệ thống với nhau (xem mục 4).
@@ -183,6 +184,9 @@ Các kiểu sau nằm trong `Common`, để cửa hàng, rương, phần thưở
 | `Coins`, `AddCoins()`, `TrySpendCoins()`, `CoinsChanged` | sảnh trừ khi mua; `GameBootstrap` cộng khi dọn phòng | ai cũng đọc |
 | `InventorySlots`, `SaveInventory()` | túi đồ của người chơi, mỗi khi thay đổi | túi đồ của người chơi, khi được sinh ra trong Scene mới |
 | `SelectedDungeonId` | sảnh, khi người chơi chọn ngục | bộ sinh màn trong Scene `Game`; chuỗi rỗng là ngục mặc định |
+| `DungeonsEntered`, `CombatRoomsCleared`, `BossesDefeated`, `RecordDungeonEntry()`, `RecordCombatClear()`, `RecordBossDefeat()` | `GameBootstrap`, khi vào ngục, dọn phòng hoặc hạ boss | `AccountService` khi kết thúc lượt |
+| `RunEndReason`, `RunSummary`, `EndRun()`, `RunEnded` | `GameBootstrap` khi thua (`Defeat`), `SceneLoader.LoadMainMenu` khi bỏ dở (`Abandoned`) | `AccountService` nghe `RunEnded` để lưu thống kê lên cloud |
+| `RunSaveSnapshot`, `RequestCloudSave()`, `SaveRequested`, `NotifyNewRunStarting()`, `NewRunStarted`, `RestoreSavedRun()` | `SceneLoader.LoadMainMenu`, `SceneLoader.LoadLobby`, `SceneLoader.StartNewRun`, `GameBootstrap.FinishGameDefeat` | `AccountService` lưu/nạp xu, vật phẩm và nguyên liệu với SQLite `/me/save` |
 
 `RunState.Reset()` (bắt đầu lượt mới) do phần lắp ráp gọi. Mỗi lần vào Play Mode `RunState` tự xóa sạch, nên vào thẳng Scene thử vẫn chạy được.
 
@@ -214,9 +218,18 @@ Các kiểu sau nằm trong `Common`, để cửa hàng, rương, phần thưở
   | 8 | bảng mở đè lên màn chơi: balo, cửa hàng, chọn ngục |
   | 10 | menu tạm dừng |
   | 20 | màn Thắng/Thua |
+  | 22 | huy hiệu trạng thái lưu thống kê tài khoản |
   | 30 | màn Cài đặt |
 
 - Bố cục HUD (khung 1920×1080): cần analog ở góc trái dưới, nút đánh và kỹ năng ở góc phải dưới, thanh máu ở góc trái trên, bản đồ nhỏ và nút tạm dừng ở góc phải trên. Thanh nhanh đặt ở giữa cạnh dưới, không đè lên cần analog hay nút đánh.
+
+### 4.10. Tài khoản và thống kê
+
+- **Không bắt buộc đăng nhập:** người chơi không có tài khoản vẫn vào được `Lobby` và `Game` bình thường; chỉ khi đã đăng nhập mới lưu thống kê lên cloud.
+- **Thời điểm kết thúc lượt (`RunState.EndRun`):** chỉ tính khi đã vào ít nhất một ngục (`DungeonsEntered > 0`) và phát đúng một lần mỗi lượt khi: (a) người chơi thua (`Defeat`), hoặc (b) bấm **Về menu chính** giữa lượt (`Abandoned`). Đóng app đột ngột giữa lượt sẽ mất thống kê của lượt đó.
+- **Đấu trường AR** không tính vào thống kê cloud trong đợt hiện tại (`DungeonsEntered == 0`).
+- **Bảo mật phiên đăng nhập:** mật khẩu không bao giờ được lưu; token chỉ giữ trong bộ nhớ (`AccountSession`), mở lại game phải đăng nhập lại. Chỉ `username` được ghi nhớ bằng `PlayerPrefs`.
+- **Tổng tích lũy & giới hạn lượt gọi:** chỉ lưu một lần khi hết lượt (`PUT /me/stats`) với tổng mục tiêu (`baseline + lượt mới`) để tránh chạm giới hạn Adafruit IO và tránh cộng đôi khi thử lại.
 
 ## 5. Tag, layer và input
 
