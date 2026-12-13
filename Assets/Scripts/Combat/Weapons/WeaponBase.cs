@@ -24,6 +24,7 @@ namespace LightSouls.Combat.Weapons
             get
             {
                 if (weaponData == null) return false;
+                if (LightSouls.Common.AdminSandboxState.NoCooldown) return true;
                 return Time.time >= lastAttackTime + EffectiveAttackInterval;
             }
         }

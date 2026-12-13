@@ -16,7 +16,7 @@ namespace LightSouls.AR
     /// Điều phối gameplay Tabletop AR: sinh đấu trường theo mặt phẳng đặt, bake NavMesh 1x,
     /// sinh nhân vật (bật CameraRelativeMovement) và chạy đợt quái / Boss khổng lồ kèm hệ thống Rune AI.
     /// </summary>
-    public sealed class ARArenaBootstrap : MonoBehaviour
+    public sealed class ARArenaBootstrap : MonoBehaviour, ISandboxARActions
     {
         [Header("AR & Điều hướng")]
         [SerializeField] private ARTabletopAnchorRig anchorRig;
@@ -48,6 +48,7 @@ namespace LightSouls.AR
         private readonly List<Transform> fallbackSpawnPoints = new List<Transform>();
 
         public bool IsBossMode => isBossMode;
+        public bool IsArenaPlaced => anchorRig != null && anchorRig.IsPlaced;
         public float CurrentFps => smoothedDeltaTime > 0.0001f ? 1f / smoothedDeltaTime : 0f;
         public string ActiveArenaLabel => activeRoom != null ? activeRoom.name : "Chưa đặt";
         public int AliveEnemyCount => enemySpawner != null ? enemySpawner.AliveEnemyCount : 0;
@@ -88,6 +89,19 @@ namespace LightSouls.AR
             }
         }
 
+        private void OnEnable()
+        {
+            SandboxARRegistry.Current = this;
+        }
+
+        private void OnDisable()
+        {
+            if (ReferenceEquals(SandboxARRegistry.Current, this))
+            {
+                SandboxARRegistry.Current = null;
+            }
+        }
+
         private void Start()
         {
             if (touchControlsRoot != null)
@@ -103,6 +117,10 @@ namespace LightSouls.AR
 
         private void OnDestroy()
         {
+            if (ReferenceEquals(SandboxARRegistry.Current, this))
+            {
+                SandboxARRegistry.Current = null;
+            }
             if (anchorRig != null)
             {
                 anchorRig.OnArenaPlaced -= HandleArenaPlaced;
@@ -267,6 +285,30 @@ namespace LightSouls.AR
         }
 
         public void ReturnToMainMenu() => SceneLoader.LoadMainMenu();
+
+        public bool SandboxClearArena()
+        {
+            if (!IsArenaPlaced || enemySpawner == null || enemySpawner.AliveEnemyCount <= 0)
+            {
+                return false;
+            }
+
+            enemySpawner.KillAllAliveEnemies(player != null ? player.gameObject : null);
+            return true;
+        }
+
+        public bool SandboxRespawnEncounter()
+        {
+            if (!IsArenaPlaced || activeRoom == null)
+            {
+                return false;
+            }
+
+            RespawnEncounter();
+            return true;
+        }
+
+        public void SandboxToggleEncounterMode() => ToggleEncounterMode();
 
         private void RebuildArenaForMode()
         {

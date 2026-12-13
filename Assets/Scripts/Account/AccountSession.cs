@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using LightSouls.Common;
 using UnityEngine;
 
 namespace LightSouls.Account
@@ -11,12 +12,16 @@ namespace LightSouls.Account
     public static class AccountSession
     {
         private const string RememberedUsernamePrefKey = "LightSouls.Account.RememberedUsername";
+        public const string LocalAdminPlayerId = "local-admin";
+        public const string LocalAdminUsername = "admin";
+        public const string LocalAdminDisplayName = "Quản Trị Viên (Sandbox)";
 
         public static string PlayerId { get; private set; } = string.Empty;
         public static string Username { get; private set; } = string.Empty;
         public static string DisplayName { get; private set; } = string.Empty;
         public static string AccessToken { get; private set; } = string.Empty;
         public static DateTime ExpiresAtUtc { get; private set; } = DateTime.MinValue;
+        public static bool IsLocalAdmin { get; private set; }
 
         public static bool IsTokenExpired =>
             !string.IsNullOrEmpty(AccessToken) && DateTime.UtcNow >= ExpiresAtUtc;
@@ -25,6 +30,8 @@ namespace LightSouls.Account
             !string.IsNullOrEmpty(PlayerId) &&
             !string.IsNullOrEmpty(AccessToken) &&
             DateTime.UtcNow < ExpiresAtUtc;
+
+        public static bool IsCloudSyncEnabled => IsLoggedIn && !IsLocalAdmin;
 
         public static event Action Changed;
 
@@ -50,8 +57,22 @@ namespace LightSouls.Account
                 parsedExpiry = DateTime.UtcNow.AddSeconds(Math.Max(1, expiresInSeconds));
             }
 
+            IsLocalAdmin = false;
+            AdminSandboxState.SetAdminActive(false);
             ExpiresAtUtc = parsedExpiry;
             SaveRememberedUsername(Username);
+            Changed?.Invoke();
+        }
+
+        public static void SetLocalAdminSession()
+        {
+            PlayerId = LocalAdminPlayerId;
+            Username = LocalAdminUsername;
+            DisplayName = LocalAdminDisplayName;
+            AccessToken = LocalAdminPlayerId;
+            ExpiresAtUtc = DateTime.UtcNow.AddYears(10);
+            IsLocalAdmin = true;
+            AdminSandboxState.SetAdminActive(true);
             Changed?.Invoke();
         }
 
@@ -66,18 +87,22 @@ namespace LightSouls.Account
             Username = username ?? string.Empty;
             DisplayName = string.IsNullOrEmpty(displayName) ? Username : displayName;
             AccessToken = accessToken ?? string.Empty;
+            IsLocalAdmin = false;
+            AdminSandboxState.SetAdminActive(false);
             ExpiresAtUtc = expiresAtUtc;
             Changed?.Invoke();
         }
 
         public static void Clear()
         {
-            bool hadState = !string.IsNullOrEmpty(PlayerId) || !string.IsNullOrEmpty(AccessToken);
+            bool hadState = !string.IsNullOrEmpty(PlayerId) || !string.IsNullOrEmpty(AccessToken) || IsLocalAdmin;
             PlayerId = string.Empty;
             Username = string.Empty;
             DisplayName = string.Empty;
             AccessToken = string.Empty;
             ExpiresAtUtc = DateTime.MinValue;
+            IsLocalAdmin = false;
+            AdminSandboxState.SetAdminActive(false);
 
             if (hadState)
             {
@@ -110,6 +135,8 @@ namespace LightSouls.Account
             DisplayName = string.Empty;
             AccessToken = string.Empty;
             ExpiresAtUtc = DateTime.MinValue;
+            IsLocalAdmin = false;
+            AdminSandboxState.SetAdminActive(false);
         }
     }
 }

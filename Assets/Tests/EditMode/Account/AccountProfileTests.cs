@@ -2,11 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading.Tasks;
 using LightSouls.Account;
 using LightSouls.Account.Editor;
 using LightSouls.Account.UI;
 using LightSouls.Common;
 using NUnit.Framework;
+using UnityEngine;
 
 namespace LightSouls.Account.Tests
 {
@@ -21,9 +23,53 @@ namespace LightSouls.Account.Tests
             public void Delete(string key) => store.Remove(key);
         }
 
+        private sealed class FakeProfileApi : IProfileApi
+        {
+            public int TotalCalls;
+            public int LoginCalls;
+
+            public Task<ApiResult<RegisterResponseDto>> RegisterAsync(string username, string password, string displayName)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<RegisterResponseDto>.Fail(400, "UNEXPECTED", "Unexpected"));
+            }
+
+            public Task<ApiResult<LoginResponseDto>> LoginAsync(string username, string password)
+            {
+                TotalCalls++;
+                LoginCalls++;
+                return Task.FromResult(ApiResult<LoginResponseDto>.Fail(401, "INVALID_CREDENTIALS", "Invalid"));
+            }
+
+            public Task<ApiResult<PlayerProfileDto>> GetProfileAsync(string accessToken)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerProfileDto>.Fail(401, "UNEXPECTED", "Unexpected"));
+            }
+
+            public Task<ApiResult<PlayerProfileDto>> UpdateStatsAsync(string accessToken, UpdateStatsRequestDto stats)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerProfileDto>.Fail(401, "UNEXPECTED", "Unexpected"));
+            }
+
+            public Task<ApiResult<PlayerSaveDto>> GetSaveAsync(string accessToken)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerSaveDto>.Fail(401, "UNEXPECTED", "Unexpected"));
+            }
+
+            public Task<ApiResult<PlayerSaveDto>> UpdateSaveAsync(string accessToken, UpdatePlayerSaveRequestDto save)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerSaveDto>.Fail(401, "UNEXPECTED", "Unexpected"));
+            }
+        }
+
         [SetUp]
         public void SetUp()
         {
+            AdminSandboxState.ResetAll();
             RunState.Reset();
             AccountSession.Clear();
         }
@@ -31,6 +77,7 @@ namespace LightSouls.Account.Tests
         [TearDown]
         public void TearDown()
         {
+            AdminSandboxState.ResetAll();
             RunState.Reset();
             AccountSession.Clear();
         }
@@ -299,6 +346,117 @@ namespace LightSouls.Account.Tests
             {
                 if (File.Exists(tempPlist)) File.Delete(tempPlist);
             }
+        }
+
+        [Test]
+        public async Task LocalAdmin_LoginAndGameplay_AreOfflineAndZeroPersistence()
+        {
+            const string rememberedKey = "LightSouls.Account.RememberedUsername";
+            const string pendingAdminKey = "LightSouls.Account.PendingSave." + AccountSession.LocalAdminPlayerId;
+            bool hadRemembered = PlayerPrefs.HasKey(rememberedKey);
+            string prevRemembered = PlayerPrefs.GetString(rememberedKey, string.Empty);
+            PlayerPrefs.DeleteKey(pendingAdminKey);
+
+            var go = new GameObject("TestAccountService");
+            var service = go.AddComponent<AccountService>();
+            var api = new FakeProfileApi();
+            service.SetDependenciesForTesting(null, api);
+
+            try
+            {
+                var res = await service.LoginAsync("admin", "admin");
+                Assert.IsTrue(res.Success);
+                Assert.IsTrue(AccountSession.IsLoggedIn);
+                Assert.IsTrue(AccountSession.IsLocalAdmin);
+                Assert.IsFalse(AccountSession.IsCloudSyncEnabled);
+                Assert.IsTrue(AdminSandboxState.IsAdminActive);
+                Assert.AreEqual(0, api.TotalCalls);
+                Assert.AreEqual(prevRemembered, PlayerPrefs.GetString(rememberedKey, string.Empty));
+                Assert.IsFalse(PlayerPrefs.HasKey(pendingAdminKey));
+
+                AdminSandboxState.SetNoCooldown(true);
+                AdminSandboxState.SetGodMode(true);
+                AdminSandboxState.SetOneShot(true);
+                AdminSandboxState.SetDoubleSpeed(true);
+                AdminSandboxState.SetFreezeEnemies(true);
+
+                RunState.AddCoins(99999);
+                RunState.SaveInventory(new[] { new ItemSlotRecord("hotbar/0", "weapon.iron_sword", 1) });
+                RunState.RecordDungeonEntry();
+                RunState.EndRun(RunEndReason.Defeat);
+                RunState.RequestCloudSave();
+                service.FlushProgressOnBackground();
+
+                var profileRes = await service.RefreshProfileAsync();
+                var saveRes = await service.RefreshSaveAsync();
+                Assert.IsTrue(profileRes.Success);
+                Assert.IsTrue(saveRes.Success);
+                Assert.IsFalse(saveRes.Data.hasSave);
+                Assert.AreEqual(0, api.TotalCalls);
+                Assert.IsFalse(service.IsSaveDirty);
+                Assert.IsFalse(PlayerPrefs.HasKey(pendingAdminKey));
+
+                service.Logout();
+                Assert.IsFalse(AccountSession.IsLoggedIn);
+                Assert.IsFalse(AccountSession.IsLocalAdmin);
+                Assert.IsFalse(AdminSandboxState.IsAdminActive);
+                Assert.IsFalse(AdminSandboxState.NoCooldown);
+                Assert.IsFalse(AdminSandboxState.GodMode);
+                Assert.IsFalse(AdminSandboxState.OneShot);
+                Assert.IsFalse(AdminSandboxState.DoubleSpeed);
+                Assert.IsFalse(AdminSandboxState.FreezeEnemies);
+                Assert.AreEqual(0, RunState.Coins);
+                Assert.AreEqual(0, RunState.InventorySlots.Count);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+                PlayerPrefs.DeleteKey(pendingAdminKey);
+                if (hadRemembered) PlayerPrefs.SetString(rememberedKey, prevRemembered);
+                else PlayerPrefs.DeleteKey(rememberedKey);
+                PlayerPrefs.Save();
+            }
+        }
+
+        [Test]
+        public async Task LocalAdmin_WrongPassword_CallsApiAndDoesNotActivateSandbox()
+        {
+            var go = new GameObject("TestAccountServiceWrong");
+            var service = go.AddComponent<AccountService>();
+            var api = new FakeProfileApi();
+            service.SetDependenciesForTesting(null, api);
+
+            try
+            {
+                var res = await service.LoginAsync("admin", "wrongpass");
+                Assert.IsFalse(res.Success);
+                Assert.AreEqual(1, api.LoginCalls);
+                Assert.IsFalse(AccountSession.IsLocalAdmin);
+                Assert.IsFalse(AdminSandboxState.IsAdminActive);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void AdminSandboxState_NoCooldown_ZeroesCooldownsAndRestoresOnDeactivate()
+        {
+            RunState.StartCooldown("test.skill", 10f);
+            Assert.Greater(RunState.CooldownRemaining("test.skill"), 0f);
+
+            AdminSandboxState.SetAdminActive(true);
+            AdminSandboxState.SetNoCooldown(true);
+            Assert.AreEqual(0f, RunState.CooldownRemaining("test.skill"));
+
+            RunState.StartCooldown("test.skill2", 10f);
+            AdminSandboxState.SetAdminActive(false);
+            Assert.IsFalse(AdminSandboxState.NoCooldown);
+            Assert.AreEqual(0f, RunState.CooldownRemaining("test.skill2"));
+
+            RunState.StartCooldown("test.skill3", 10f);
+            Assert.Greater(RunState.CooldownRemaining("test.skill3"), 0f);
         }
     }
 }

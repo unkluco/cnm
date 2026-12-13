@@ -9,6 +9,7 @@ using LightSouls.Lobby;
 using LightSouls.MapGeneration;
 using LightSouls.UI;
 using UnityEngine;
+using UnityEngine.AI;
 
 namespace LightSouls.Game
 {
@@ -80,7 +81,10 @@ namespace LightSouls.Game
         private PlayerController player;
         private Transform levelExitPoint;
         private RoomLifecycleController exitRoom;
+        private DungeonRuntimeContext runtimeContext;
         private RoomModule roomInCombat;
+        private RoomModule lastCombatRoom;
+        private int nextTreasureRoomIndex;
         private BossKind? currentBossKind;
         private CraftingCatalogSO craftingCatalog;
         private DungeonArrivalBanner arrivalBanner;
@@ -187,6 +191,8 @@ namespace LightSouls.Game
             }
 
             levelExitPoint = context.LevelExitPoint;
+            runtimeContext = context;
+            nextTreasureRoomIndex = 0;
             RunState.RecordDungeonEntry();
             SpawnPlayer(context.PlayerSpawnPoint);
 
@@ -447,6 +453,7 @@ namespace LightSouls.Game
 
             // Gán trước khi sinh quái: phòng không có điểm sinh quái sẽ phát AllEnemiesDefeated ngay trong SpawnWave.
             roomInCombat = room;
+            lastCombatRoom = room;
             currentBossKind=null;
             enemySpawner.ConfigureChallenge(RunState.SelectedDungeonId,room.GraphDepth,RunState.DungeonsEntered,RunState.CombatRoomsCleared);
             if (player != null)
@@ -568,6 +575,202 @@ namespace LightSouls.Game
             RunState.EndRun(RunEndReason.Defeat);
             RunState.RequestCloudSave();
             resultScreen.ShowDefeat();
+        }
+
+        public bool SandboxClearCurrentRoom()
+        {
+            if (isFinished || enemySpawner == null) return false;
+
+            if (enemySpawner.AliveEnemyCount > 0)
+            {
+                enemySpawner.KillAllAliveEnemies(player != null ? player.gameObject : null);
+                return true;
+            }
+
+            if (roomInCombat != null)
+            {
+                HandleWaveDefeated();
+                return true;
+            }
+
+            CombatToast.Show("Không có quái nào đang chiến đấu.");
+            return false;
+        }
+
+        public bool SandboxRespawnCurrentRoom()
+        {
+            if (isFinished || enemySpawner == null) return false;
+
+            RoomModule targetRoom = roomInCombat ?? lastCombatRoom ?? FindPlayerCombatRoom();
+            if (targetRoom == null)
+            {
+                CombatToast.Show("Hãy vào một phòng chiến đấu hoặc phòng Boss trước.");
+                return false;
+            }
+
+            if (enemySpawner.AliveEnemyCount > 0)
+            {
+                enemySpawner.ClearEnemies();
+            }
+
+            roomInCombat = targetRoom;
+            lastCombatRoom = targetRoom;
+            currentBossKind = null;
+            targetRoom.LifecycleController?.ReenterCombatForSandbox();
+            if (player != null)
+            {
+                player.InLockedCombat = true;
+            }
+
+            enemySpawner.ConfigureChallenge(RunState.SelectedDungeonId, targetRoom.GraphDepth, RunState.DungeonsEntered, RunState.CombatRoomsCleared);
+            if (targetRoom.RoomType == RoomType.Exit && enemySpawner.SpawnBoss(targetRoom.GetCurrentWorldBounds(), targetRoom.transform.position.y, player))
+            {
+                currentBossKind = enemySpawner.ActiveBoss.Kind;
+                targetRoom.GetComponent<BossArenaDressing>()?.Apply(enemySpawner.ActiveBoss.Definition);
+                if (cameraFollow != null) cameraFollow.SetBossFocus(enemySpawner.ActiveBoss);
+                CombatToast.Show($"Sandbox: Đã gọi lại Boss {enemySpawner.ActiveBoss.Definition.Title}");
+                return true;
+            }
+
+            enemySpawner.SpawnWave(targetRoom.EnemySpawnPoints);
+            CombatToast.Show("Sandbox: Đã spawn lại quái trong phòng.");
+            return true;
+        }
+
+        public bool SandboxTeleportToBossRoom()
+        {
+            if (exitRoom == null || exitRoom.Room == null)
+            {
+                CombatToast.Show("Không tìm thấy phòng Boss.");
+                return false;
+            }
+
+            TeleportPlayerToRoom(exitRoom.Room);
+            CombatToast.Show("Sandbox: Đã dịch chuyển tới Phòng Boss.");
+            return true;
+        }
+
+        public bool SandboxTeleportToTreasureRoom()
+        {
+            if (runtimeContext == null || runtimeContext.SpawnedRooms == null)
+            {
+                CombatToast.Show("Chưa có dữ liệu bản đồ.");
+                return false;
+            }
+
+            var treasureRooms = new List<RoomModule>();
+            foreach (var room in runtimeContext.SpawnedRooms)
+            {
+                if (room != null && room.RoomType == RoomType.Treasure)
+                {
+                    treasureRooms.Add(room);
+                }
+            }
+
+            if (treasureRooms.Count == 0)
+            {
+                CombatToast.Show("Màn này không có Phòng Rương.");
+                return false;
+            }
+
+            RoomModule target = treasureRooms[nextTreasureRoomIndex % treasureRooms.Count];
+            nextTreasureRoomIndex = (nextTreasureRoomIndex + 1) % treasureRooms.Count;
+            TeleportPlayerToRoom(target);
+            CombatToast.Show("Sandbox: Đã dịch chuyển tới Phòng Rương.");
+            return true;
+        }
+
+        public bool SandboxSkipToNextDungeon()
+        {
+            if (isFinished || dungeonGenerator == null || dungeonGenerator.Catalog == null)
+            {
+                return false;
+            }
+
+            var entries = new List<DungeonEntry>();
+            foreach (var entry in dungeonGenerator.Catalog.Entries)
+            {
+                if (entry != null && entry.config != null && !string.IsNullOrEmpty(entry.dungeonId))
+                {
+                    entries.Add(entry);
+                }
+            }
+
+            if (entries.Count == 0)
+            {
+                CombatToast.Show("Không có cấu hình hầm ngục tiếp theo.");
+                return false;
+            }
+
+            int currentIndex = entries.FindIndex(e =>
+                string.Equals(e.dungeonId, RunState.SelectedDungeonId, System.StringComparison.OrdinalIgnoreCase) ||
+                e.config == dungeonGenerator.ActiveConfig);
+            int nextIndex = currentIndex >= 0 ? (currentIndex + 1) % entries.Count : 0;
+            DungeonEntry next = entries[nextIndex];
+
+            isFinished = true;
+            if (player != null)
+            {
+                player.SetInputActive(false);
+                RunState.CarryHealthToNextDungeon(player.CurrentHealth / Mathf.Max(1f, player.MaxHealth));
+            }
+
+            RunState.SelectedDungeonId = next.dungeonId;
+            RunState.SetPortalArrivalMessage("Sandbox: Chuyển nhanh đến " + next.displayName);
+            SceneLoader.LoadGame();
+            return true;
+        }
+
+        private RoomModule FindPlayerCombatRoom()
+        {
+            if (player == null || runtimeContext == null || runtimeContext.SpawnedRooms == null) return null;
+
+            Vector3 pos = player.transform.position;
+            foreach (var room in runtimeContext.SpawnedRooms)
+            {
+                if (room == null || room.LifecycleController == null || !room.LifecycleController.RequiresCombatLock) continue;
+                Bounds b = room.GetCurrentWorldBounds();
+                b.Expand(new Vector3(0f, 4f, 0f));
+                if (b.Contains(pos)) return room;
+            }
+            return null;
+        }
+
+        private void TeleportPlayerToRoom(RoomModule destination)
+        {
+            if (isFinished || player == null || player.IsDead || destination == null) return;
+
+            if (roomInCombat != null && roomInCombat != destination)
+            {
+                enemySpawner.ClearEnemies();
+                if (cameraFollow != null) cameraFollow.SetBossFocus(null);
+                roomInCombat.LifecycleController?.InitializeLifecycle();
+                roomInCombat = null;
+                currentBossKind = null;
+                player.InLockedCombat = false;
+            }
+
+            Bounds bounds = destination.GetCurrentWorldBounds();
+            Vector3 targetPos = destination.PlayerSpawnPoint != null
+                ? destination.PlayerSpawnPoint.position
+                : destination.RoomType == RoomType.Exit
+                    ? bounds.center + new Vector3(0f, 0f, -Mathf.Min(5.5f, bounds.extents.z * 0.45f))
+                    : bounds.center + new Vector3(0f, 0f, -Mathf.Min(2.5f, bounds.extents.z * 0.35f));
+            targetPos.y = destination.transform.position.y;
+
+            if (NavMesh.SamplePosition(targetPos, out NavMeshHit navHit, 5f, NavMesh.AllAreas))
+            {
+                targetPos = navHit.position;
+            }
+
+            player.Teleport(targetPos);
+
+            if (destination.RoomType == RoomType.Exit &&
+                destination.LifecycleController != null &&
+                destination.LifecycleController.State == RoomLifecycleState.Unvisited)
+            {
+                destination.LifecycleController.EnterCombat();
+            }
         }
     }
 }

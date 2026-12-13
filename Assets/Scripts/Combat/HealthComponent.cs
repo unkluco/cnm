@@ -75,6 +75,7 @@ namespace LightSouls.Combat
         public void TakeDamage(DamageInfo info)
         {
             if (_isDead) return;
+            if (AdminSandboxState.GodMode && gameObject.CompareTag("Player")) return;
 
             if (invincibleAfterHit && Time.time - _lastHitTime < invincibilityDuration)
             {

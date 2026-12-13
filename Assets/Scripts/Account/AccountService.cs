@@ -22,6 +22,7 @@ namespace LightSouls.Account
     {
         private const string ConfigResourceName = "ProfileApiConfig";
         private const string PendingSavePrefPrefix = "LightSouls.Account.PendingSave.";
+        private const string LocalAdminPassword = "admin";
         private const float AutoSaveDebounceSeconds = 2.5f;
         private const int MaxSyncAttempts = 3;
         private static readonly float[] RetryDelaysSeconds = { 1.5f, 3.0f };
@@ -143,12 +144,63 @@ namespace LightSouls.Account
             return apiClient.RegisterAsync(username, password, displayName);
         }
 
+        public static bool IsLocalAdminCredentials(string username, string password)
+        {
+            return string.Equals((username ?? string.Empty).Trim(), AccountSession.LocalAdminUsername, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(password, LocalAdminPassword, StringComparison.Ordinal);
+        }
+
         public async Task<ApiResult<LoginResponseDto>> LoginAsync(string username, string password)
         {
+            if (IsLocalAdminCredentials(username, password))
+            {
+                statsSyncGeneration++;
+                saveSyncGeneration++;
+                isSyncingStats = false;
+                isSyncingSave = false;
+                isSaveDirty = false;
+                pendingResyncAfterCurrentSave = false;
+                LatestSave = null;
+                ledger.ClearSession();
+                SetSyncStatus(SyncBadgeState.Hidden, string.Empty);
+
+                RunState.Reset();
+                AccountSession.SetLocalAdminSession();
+
+                LatestProfile = new PlayerProfileDto
+                {
+                    schemaVersion = 1,
+                    playerId = AccountSession.LocalAdminPlayerId,
+                    displayName = AccountSession.LocalAdminDisplayName,
+                    stats = new PlayerStatsDto(),
+                    updatedAt = "Offline • Không lưu dữ liệu"
+                };
+                ProfileUpdated?.Invoke(LatestProfile);
+
+                return ApiResult<LoginResponseDto>.Ok(200, new LoginResponseDto
+                {
+                    accessToken = AccountSession.LocalAdminPlayerId,
+                    tokenType = "local",
+                    expiresAt = AccountSession.ExpiresAtUtc.ToString("O"),
+                    expiresInSeconds = 315360000,
+                    player = new LoginPlayerDto
+                    {
+                        playerId = AccountSession.LocalAdminPlayerId,
+                        username = AccountSession.LocalAdminUsername,
+                        displayName = AccountSession.LocalAdminDisplayName
+                    }
+                });
+            }
+
             var loginResult = await apiClient.LoginAsync(username, password);
             if (!loginResult.Success || loginResult.Data == null || loginResult.Data.player == null)
             {
                 return loginResult;
+            }
+
+            if (AccountSession.IsLocalAdmin)
+            {
+                RunState.Reset();
             }
 
             var p = loginResult.Data.player;
@@ -184,6 +236,11 @@ namespace LightSouls.Account
 
         public async Task<ApiResult<PlayerProfileDto>> RefreshProfileAsync()
         {
+            if (AccountSession.IsLocalAdmin)
+            {
+                return ApiResult<PlayerProfileDto>.Ok(200, LatestProfile);
+            }
+
             if (!AccountSession.IsLoggedIn)
             {
                 return ApiResult<PlayerProfileDto>.Fail(401, "TOKEN_EXPIRED", "Not logged in.", false);
@@ -206,6 +263,16 @@ namespace LightSouls.Account
 
         public async Task<ApiResult<PlayerSaveDto>> RefreshSaveAsync()
         {
+            if (AccountSession.IsLocalAdmin)
+            {
+                return ApiResult<PlayerSaveDto>.Ok(200, new PlayerSaveDto
+                {
+                    schemaVersion = 1,
+                    playerId = AccountSession.LocalAdminPlayerId,
+                    hasSave = false
+                });
+            }
+
             if (!AccountSession.IsLoggedIn)
             {
                 return ApiResult<PlayerSaveDto>.Fail(401, "TOKEN_EXPIRED", "Not logged in.", false);
@@ -227,6 +294,7 @@ namespace LightSouls.Account
 
         public void Logout()
         {
+            bool wasLocalAdmin = AccountSession.IsLocalAdmin;
             statsSyncGeneration++;
             saveSyncGeneration++;
             isSyncingStats = false;
@@ -237,12 +305,16 @@ namespace LightSouls.Account
             LatestSave = null;
             ledger.ClearSession();
             AccountSession.Clear();
+            if (wasLocalAdmin)
+            {
+                RunState.Reset();
+            }
             SetSyncStatus(SyncBadgeState.Hidden, string.Empty);
         }
 
         private void HandleRunEnded(RunSummary summary)
         {
-            if (!AccountSession.IsLoggedIn)
+            if (!AccountSession.IsCloudSyncEnabled)
             {
                 return;
             }
@@ -253,7 +325,7 @@ namespace LightSouls.Account
 
         private void HandleNewRunStarted()
         {
-            if (!AccountSession.IsLoggedIn)
+            if (!AccountSession.IsCloudSyncEnabled)
             {
                 return;
             }
@@ -296,7 +368,7 @@ namespace LightSouls.Account
 
         private void ScheduleDebouncedAutoSave()
         {
-            if (RunState.IsApplyingRunLifecycleTransition || !AccountSession.IsLoggedIn)
+            if (RunState.IsApplyingRunLifecycleTransition || !AccountSession.IsCloudSyncEnabled)
             {
                 return;
             }
@@ -313,7 +385,7 @@ namespace LightSouls.Account
 
         public void FlushProgressOnBackground()
         {
-            if (!AccountSession.IsLoggedIn)
+            if (!AccountSession.IsCloudSyncEnabled)
             {
                 return;
             }
@@ -332,7 +404,7 @@ namespace LightSouls.Account
         private void FlushDebouncedSave(bool flushPlayerPrefsToDisk, bool syncToCloud)
         {
             isSaveDirty = false;
-            if (!AccountSession.IsLoggedIn)
+            if (!AccountSession.IsCloudSyncEnabled)
             {
                 return;
             }
@@ -346,7 +418,7 @@ namespace LightSouls.Account
 
         private void HandleSaveRequested(RunSaveSnapshot snapshot)
         {
-            if (!AccountSession.IsLoggedIn)
+            if (!AccountSession.IsCloudSyncEnabled)
             {
                 return;
             }
@@ -414,7 +486,7 @@ namespace LightSouls.Account
 
         public async Task<bool> SyncPendingStatsAsync()
         {
-            if (!ledger.HasPending || !AccountSession.IsLoggedIn)
+            if (!ledger.HasPending || !AccountSession.IsCloudSyncEnabled)
             {
                 return false;
             }
@@ -432,7 +504,7 @@ namespace LightSouls.Account
             {
                 for (int attempt = 0; attempt < MaxSyncAttempts; attempt++)
                 {
-                    if (myGen != statsSyncGeneration || !AccountSession.IsLoggedIn)
+                    if (myGen != statsSyncGeneration || !AccountSession.IsCloudSyncEnabled)
                     {
                         SetSyncStatus(SyncBadgeState.FailedWillRetry, "Chưa lưu được, sẽ thử lại");
                         return false;
@@ -487,7 +559,7 @@ namespace LightSouls.Account
 
         public async Task<bool> SyncPendingSaveAsync()
         {
-            if (!AccountSession.IsLoggedIn)
+            if (!AccountSession.IsCloudSyncEnabled)
             {
                 return false;
             }
@@ -516,7 +588,7 @@ namespace LightSouls.Account
             {
                 for (int attempt = 0; attempt < MaxSyncAttempts; attempt++)
                 {
-                    if (myGen != saveSyncGeneration || !AccountSession.IsLoggedIn)
+                    if (myGen != saveSyncGeneration || !AccountSession.IsCloudSyncEnabled)
                     {
                         SetSyncStatus(SyncBadgeState.FailedWillRetry, "Chưa lưu được, sẽ thử lại");
                         return false;
@@ -585,7 +657,7 @@ namespace LightSouls.Account
             finally
             {
                 isSyncingSave = false;
-                if (pendingResyncAfterCurrentSave && AccountSession.IsLoggedIn)
+                if (pendingResyncAfterCurrentSave && AccountSession.IsCloudSyncEnabled)
                 {
                     pendingResyncAfterCurrentSave = false;
                     _ = SyncPendingSaveAsync();

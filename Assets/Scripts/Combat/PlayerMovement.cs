@@ -47,7 +47,7 @@ namespace LightSouls.Combat
             }
         }
 
-        public float EffectiveMoveSpeed => moveSpeed * CurrentSpeedMultiplier;
+        public float EffectiveMoveSpeed => moveSpeed * CurrentSpeedMultiplier * (AdminSandboxState.DoubleSpeed ? 2f : 1f);
 
         [Header("Kỹ năng Lướt (Dash Skill)")]
         [SerializeField] private float dashSpeed = 18f;
@@ -91,7 +91,7 @@ namespace LightSouls.Combat
         public bool IsDashing => _isDashing;
         public bool RuneDashMode => _runeDashMode;
         public Vector3 FacingDirection => transform.forward;
-        public float DashCooldownRemaining => Mathf.Max(0f, (_lastDashTime + EffectiveDashCooldown) - Time.time);
+        public float DashCooldownRemaining => AdminSandboxState.NoCooldown ? 0f : Mathf.Max(0f, (_lastDashTime + EffectiveDashCooldown) - Time.time);
         public float DashCooldownRatio => Mathf.Clamp01(DashCooldownRemaining / Mathf.Max(0.01f, EffectiveDashCooldown));
 
         /// <summary>Thời gian hồi lướt sau hệ số trang bị (Áo Choàng Bóng Đêm...).</summary>
@@ -201,7 +201,7 @@ namespace LightSouls.Combat
         public bool TryPerformDash()
         {
             if (_isDashing || !_isInputActive||Time.timeScale<=0||GetComponent<PlayerController>()?.IsDead==true) return false;
-            if (Time.time < _lastDashTime + EffectiveDashCooldown) return false;
+            if (!AdminSandboxState.NoCooldown && Time.time < _lastDashTime + EffectiveDashCooldown) return false;
 
             _lastDashTime = Time.time;
 
