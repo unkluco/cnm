@@ -294,6 +294,8 @@ namespace LightSouls.AR.Editor
             var xrOrigin = originGo.GetComponent<XROrigin>();
             xrOrigin.CameraFloorOffsetObject = offsetGo;
             xrOrigin.Camera = cam;
+            // Bắt buộc = 0 cho ARKit/ARCore Device Tracking Origin Mode để không cộng 1.1176m vào Camera Offset & TrackablesParent.
+            xrOrigin.CameraYOffset = 0f;
 
             var planeMgr = originGo.GetComponent<ARPlaneManager>();
             planeMgr.planePrefab = planePrefab;

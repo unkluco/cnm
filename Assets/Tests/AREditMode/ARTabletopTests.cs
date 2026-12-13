@@ -117,5 +117,115 @@ namespace LightSouls.AR.Tests
             StringAssert.Contains("ARCore chưa tạo được neo", unanchored);
             StringAssert.Contains("Camera + Gyro Fallback", fallback);
         }
+
+        [Test]
+        public void SelectBestTabletopCandidatePrefersElevatedBoxOverLargeFloorBelow()
+        {
+            Vector3 camPos = new Vector3(0f, 1.25f, 0f);
+            // Mặt sàn nhà lớn (3.70m x 1.49m) bên dưới, dù tia tâm xuyên trúng trực tiếp
+            var floorHit = new TabletopPlaneCandidate(
+                id: 1,
+                targetPosition: new Vector3(0f, 0.0f, 1.15f),
+                rotation: Quaternion.identity,
+                planeSize: new Vector2(3.70f, 1.49f),
+                viewportDistanceFromCenter: 0.01f,
+                isDirectRayHit: true);
+
+            // Mặt hộp gỗ / bàn cao hơn (Y = 0.62m), gần camera hơn và gần tâm ngắm
+            var tabletopBox = new TabletopPlaneCandidate(
+                id: 2,
+                targetPosition: new Vector3(0.03f, 0.62f, 0.58f),
+                rotation: Quaternion.identity,
+                planeSize: new Vector2(0.40f, 0.38f),
+                viewportDistanceFromCenter: 0.07f,
+                isDirectRayHit: false);
+
+            bool ok = ARTabletopMath.SelectBestTabletopCandidate(
+                camPos,
+                new[] { floorHit, tabletopBox },
+                out var chosen,
+                out var level);
+
+            Assert.IsTrue(ok);
+            Assert.AreEqual(2, chosen.Id, "Elevated tabletop near camera & screen center must win over the large floor below.");
+            Assert.AreEqual(TabletopSurfaceLevel.ElevatedTabletop, level);
+        }
+
+        [Test]
+        public void SelectBestTabletopCandidateMarksLowFloorWhenTableIsOffScreen()
+        {
+            Vector3 camPos = new Vector3(0f, 1.30f, 0f);
+            var floorHit = new TabletopPlaneCandidate(
+                id: 10,
+                targetPosition: new Vector3(0f, 0.0f, 1.20f),
+                rotation: Quaternion.identity,
+                planeSize: new Vector2(3.50f, 2.10f),
+                viewportDistanceFromCenter: 0.02f,
+                isDirectRayHit: true);
+
+            // Mặt bàn nằm lệch hẳn ra rìa ngoài vùng tự bắt tâm (> MaxOffCenterAutoSnapViewportDist)
+            var offscreenTable = new TabletopPlaneCandidate(
+                id: 11,
+                targetPosition: new Vector3(0.95f, 0.72f, 0.60f),
+                rotation: Quaternion.identity,
+                planeSize: new Vector2(0.55f, 0.50f),
+                viewportDistanceFromCenter: 0.62f,
+                isDirectRayHit: false);
+
+            bool ok = ARTabletopMath.SelectBestTabletopCandidate(
+                camPos,
+                new[] { floorHit, offscreenTable },
+                out var chosen,
+                out var level);
+
+            Assert.IsTrue(ok);
+            Assert.AreEqual(10, chosen.Id, "When aiming far away from the table at the floor, reticle targets the floor with LowFloor warning.");
+            Assert.AreEqual(TabletopSurfaceLevel.LowFloor, level);
+        }
+
+        [Test]
+        public void SanitizePlaneSizeDoesNotInflateSmallBoxToRoomFloor()
+        {
+            Vector2 sanitized = ARTabletopMath.SanitizePlaneSize(new Vector2(0.18f, 0.22f));
+            Assert.AreEqual(0.25f, sanitized.x, 0.001f);
+            Assert.AreEqual(0.25f, sanitized.y, 0.001f);
+        }
+
+        [Test]
+        public void ComputeAlignedOriginPoseFromTrackablesEliminatesARKitDeviceYOffsetAndPreservesPivotOnRotate()
+        {
+            // Giả lập iOS ARKit Device mode có TrackablesParent lệch (0, 1.1176, 0) + người chơi xoay chủ động 45 độ ở scale 28x
+            Vector3 trackablesOffset = new Vector3(0f, 1.1176f, 0f);
+            Quaternion trackablesRot = Quaternion.Euler(0f, 12f, 0f);
+            Vector3 anchorLocalPos = new Vector3(0.18f, -0.42f, 0.74f);
+            Quaternion anchorLocalRot = Quaternion.Euler(0f, -25f, 0f);
+            Vector3 arenaPivot = Vector3.zero;
+            float scale = 28f;
+            float userYaw = 45f;
+
+            Pose originPose = ARTabletopMath.ComputeAlignedOriginPoseFromTrackables(
+                trackablesOffset,
+                trackablesRot,
+                anchorLocalPos,
+                anchorLocalRot,
+                arenaPivot,
+                scale,
+                userYaw);
+
+            Vector3 anchorInOrigin = trackablesOffset + trackablesRot * anchorLocalPos;
+            Vector3 worldAnchorPos = originPose.position + originPose.rotation * (anchorInOrigin * scale);
+            Quaternion worldAnchorRot = originPose.rotation * (trackablesRot * anchorLocalRot);
+
+            Assert.Less(Vector3.Distance(worldAnchorPos, arenaPivot), 0.001f, "World position of ARAnchor must match arenaPivot with zero vertical drop or parallax lever arm.");
+            Assert.Less(Quaternion.Angle(worldAnchorRot, Quaternion.Euler(0f, userYaw, 0f)), 0.01f, "Arena yaw rotation must match userYawDegrees around Y.");
+        }
+
+        [Test]
+        public void ARArenaSceneXROriginHasZeroCameraYOffsetForARKitCompatibility()
+        {
+            string sceneText = File.ReadAllText("Assets/Scenes/ARArena.unity");
+            StringAssert.Contains("m_CameraYOffset: 0", sceneText, "XROrigin CameraYOffset must be 0 so ARKit Device TrackingOriginMode does not shift TrackablesParent by 1.1176m.");
+            StringAssert.DoesNotContain("m_CameraYOffset: 1.1176", sceneText);
+        }
     }
 }
