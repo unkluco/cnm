@@ -80,6 +80,7 @@ namespace LightSouls.Combat.Inventory
         private readonly Dictionary<string, ParticleSystem> _equipmentAuras = new Dictionary<string, ParticleSystem>();
         private readonly Dictionary<string, EquipmentDataSO> _appliedEquipment = new Dictionary<string, EquipmentDataSO>();
 
+        public ItemDatabaseSO ItemDatabase => itemDatabase;
         public int SelectedHotbarIndex => _selectedHotbarIndex;
         public ItemDefinitionSO SelectedItem => _hotbarSlots[_selectedHotbarIndex].Item;
         public string SelectedSlotKey => _hotbarSlots[_selectedHotbarIndex].SlotKey;
@@ -745,6 +746,108 @@ namespace LightSouls.Combat.Inventory
 
             ApplyEquipmentStats();
             Changed?.Invoke();
+        }
+
+        public bool TryGiveAndEquipWeapon(WeaponDataSO weapon)
+        {
+            if (weapon == null) return false;
+
+            for (int i = 0; i < HotbarSize; i++)
+            {
+                if (!_hotbarSlots[i].IsEmpty && _hotbarSlots[i].Item.ItemId == weapon.ItemId)
+                {
+                    SelectHotbarSlot(i);
+                    return true;
+                }
+            }
+
+            InventorySlot bagMatch = null;
+            for (int i = 0; i < BackpackSize; i++)
+            {
+                if (!_backpackSlots[i].IsEmpty && _backpackSlots[i].Item.ItemId == weapon.ItemId)
+                {
+                    bagMatch = _backpackSlots[i];
+                    break;
+                }
+            }
+
+            int targetHotbar = -1;
+            for (int i = 0; i < HotbarSize; i++)
+            {
+                if (_hotbarSlots[i].IsEmpty)
+                {
+                    targetHotbar = i;
+                    break;
+                }
+            }
+
+            if (bagMatch != null)
+            {
+                if (targetHotbar >= 0)
+                {
+                    _hotbarSlots[targetHotbar].Set(bagMatch.Item, bagMatch.Count);
+                    bagMatch.Clear();
+                    _selectedHotbarIndex = targetHotbar;
+                }
+                else
+                {
+                    var currentSlot = _hotbarSlots[_selectedHotbarIndex];
+                    var oldItem = currentSlot.Item;
+                    int oldCount = currentSlot.Count;
+                    currentSlot.Set(bagMatch.Item, bagMatch.Count);
+                    bagMatch.Set(oldItem, oldCount);
+                }
+            }
+            else if (targetHotbar >= 0)
+            {
+                _hotbarSlots[targetHotbar].Set(weapon, 1);
+                _selectedHotbarIndex = targetHotbar;
+            }
+            else
+            {
+                var currentSlot = _hotbarSlots[_selectedHotbarIndex];
+                if (!currentSlot.IsEmpty)
+                {
+                    for (int i = 0; i < BackpackSize; i++)
+                    {
+                        if (_backpackSlots[i].IsEmpty)
+                        {
+                            _backpackSlots[i].Set(currentSlot.Item, currentSlot.Count);
+                            break;
+                        }
+                    }
+                }
+                currentSlot.Set(weapon, 1);
+            }
+
+            ApplyEquipmentStats();
+            SaveToRunState();
+            Changed?.Invoke();
+            OnHotbarSelectionChanged?.Invoke(_selectedHotbarIndex, SelectedItem);
+            return true;
+        }
+
+        public int GrantAllCraftMaterials(int amountPerMaterial)
+        {
+            if (itemDatabase == null || amountPerMaterial <= 0) return 0;
+
+            int grantedTypes = 0;
+            foreach (var item in itemDatabase.AllItems)
+            {
+                if (!IsMaterial(item)) continue;
+                var slot = GetOrCreateMaterialSlot(item);
+                if (slot == null) continue;
+                int add = Mathf.Min(amountPerMaterial, Mathf.Max(0, item.MaxStack - slot.Count));
+                if (add <= 0) continue;
+                slot.Set(item, slot.Count + add);
+                grantedTypes++;
+            }
+
+            if (grantedTypes > 0)
+            {
+                PublishMaterialOrCraftChange(SelectedItem);
+            }
+            return grantedTypes;
         }
 
         private IEnumerable<InventorySlot> GetGeneralSlots()

@@ -148,10 +148,14 @@ namespace LightSouls.Common
                 IsApplyingRunLifecycleTransition = false;
             }
         }
-        public static float CooldownRemaining(string key) => !string.IsNullOrEmpty(key) && combatCooldowns.TryGetValue(key, out float until)
-            ? Mathf.Max(0f, until - Time.time) : 0f;
+        public static void ClearCooldowns() => combatCooldowns.Clear();
+        public static float CooldownRemaining(string key) => AdminSandboxState.NoCooldown
+            ? 0f
+            : (!string.IsNullOrEmpty(key) && combatCooldowns.TryGetValue(key, out float until)
+                ? Mathf.Max(0f, until - Time.time) : 0f);
         public static void StartCooldown(string key, float duration)
         {
+            if (AdminSandboxState.NoCooldown) return;
             if (!string.IsNullOrEmpty(key) && duration > 0f) combatCooldowns[key] = Time.time + duration;
         }
 

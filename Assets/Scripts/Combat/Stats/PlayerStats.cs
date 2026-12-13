@@ -50,7 +50,8 @@ namespace LightSouls.Combat.Stats
             }
 
             var stats = attacker.GetComponentInParent<PlayerStats>();
-            return stats == null ? 1f : stats.Get(StatType.DamageDealt);
+            float baseMultiplier = stats == null ? 1f : stats.Get(StatType.DamageDealt);
+            return stats != null && AdminSandboxState.OneShot ? baseMultiplier * 100f : baseMultiplier;
         }
 
         private void Awake()
@@ -161,6 +162,7 @@ namespace LightSouls.Combat.Stats
 
         public float GetHazardMultiplier(HazardKind kind)
         {
+            if (AdminSandboxState.GodMode) return 0f;
             switch (kind)
             {
                 case HazardKind.Lava: return Get(StatType.LavaDamage);

@@ -194,7 +194,7 @@ namespace LightSouls.Combat.Enemies
 
         private float _stunnedUntil = -1f;
 
-        public bool IsStunned => Time.time < _stunnedUntil;
+        public bool IsStunned => AdminSandboxState.FreezeEnemies || Time.time < _stunnedUntil;
 
         public void Stun(float duration)
         {

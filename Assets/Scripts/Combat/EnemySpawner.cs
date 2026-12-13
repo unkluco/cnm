@@ -265,6 +265,29 @@ namespace LightSouls.Combat
         }
 
         /// <summary>
+        /// Tiêu diệt ngay lập tức toàn bộ quái đang sống trong đợt hiện tại (Sandbox Admin).
+        /// </summary>
+        public int KillAllAliveEnemies(GameObject attacker)
+        {
+            if (_aliveEnemies.Count == 0) return 0;
+
+            var snapshot = _aliveEnemies.ToArray();
+            int killed = 0;
+            foreach (var d in snapshot)
+            {
+                if (d == null || d.IsDead) continue;
+                var comp = d as Component;
+                Vector3 hitPos = comp != null ? comp.transform.position : transform.position;
+                float maxHp = d is HealthComponent hc ? hc.MaxHealth : 0f;
+                float lethal = Mathf.Max(999999f, maxHp * 100f);
+                d.TakeDamage(new DamageInfo(lethal, attacker, hitPos));
+                killed++;
+            }
+
+            return killed;
+        }
+
+        /// <summary>
         /// Dọn dẹp toàn bộ quái vật đang tồn tại (khi reset scene hoặc rời phòng).
         /// </summary>
         public void ClearEnemies()

@@ -119,6 +119,22 @@ namespace LightSouls.MapGeneration
             return true;
         }
 
+        /// <summary>
+        /// Đưa phòng trở lại trạng thái giao tranh (khóa cửa) để Sandbox spawn lại đợt quái.
+        /// </summary>
+        public bool ReenterCombatForSandbox()
+        {
+            if (!RequiresCombatLock)
+            {
+                return false;
+            }
+
+            State = RoomLifecycleState.Combat;
+            SetConnectedDoorsLocked(true);
+            SetConnectedDoorFramesColor(LandmarkColorCombatLocked);
+            return true;
+        }
+
         private void OnTriggerEnter(Collider other)
         {
             if (State != RoomLifecycleState.Unvisited || !RequiresCombatLock || other == null)
