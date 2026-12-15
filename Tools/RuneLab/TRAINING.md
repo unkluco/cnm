@@ -24,6 +24,8 @@ AdamW, warmup và cosine decay, tối đa 20 epoch × 6 batch cho mỗi fold. Ba
 
 ## Chạy
 
+Bản [dữ liệu huấn luyện công khai](data/README.md) chứa tọa độ và nhãn của 260 nét. Dùng `--dataset data/samples.jsonl` để đọc bản này.
+
 Trong thư mục RuneLab với môi trường Python riêng đã cài `requirements.txt` (PyTorch CUDA nếu cần):
 
 ```powershell
