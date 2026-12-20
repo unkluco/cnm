@@ -150,3 +150,49 @@ class ErrorResponse(BaseModel):
 
     detail: str
     error: ErrorDetail
+
+
+class ReplayEventRecord(BaseModel):
+    """Một sự kiện trong nhật ký replay của lượt chơi."""
+
+    tick: StrictInt
+    kind: StrictInt
+    arg0: StrictInt = 0
+    arg1: StrictInt = 0
+
+
+class RoomCheckpointRecord(BaseModel):
+    """Checkpoint trạng thái phòng gắn chuỗi băm SHA-256."""
+
+    tick: StrictInt
+    roomIndex: StrictInt
+    hp: StrictInt
+    score: StrictInt
+    rngCursor: StrictInt
+    rollingHash: str
+
+
+class VerifyDailyReplayRequest(BaseModel):
+    """Payload xác thực replay Daily Run gửi từ Unity."""
+
+    formatVersion: StrictInt
+    gameVersion: str = ""
+    saveVersion: StrictInt = 0
+    utcDay: str
+    seed: StrictInt
+    isDailyRun: bool
+    events: list[ReplayEventRecord] = Field(default_factory=list)
+    checkpoints: list[RoomCheckpointRecord] = Field(default_factory=list)
+    finalDigest: str
+
+
+class VerifyDailyReplayResponse(BaseModel):
+    """Kết quả xác thực toàn vẹn và độ hợp lý của replay Daily Run."""
+
+    accepted: bool
+    utcDay: str
+    seed: int
+    reason: str
+    eventsCount: int
+    checkpointsCount: int
+    finalDigest: str

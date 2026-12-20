@@ -1,15 +1,18 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import json
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from app.adafruit import AdafruitError, AdafruitIOClient
 from app.config import Settings, get_settings
 from app.database import DuplicateUsernameError, PlayerDatabase, PlayerRecord, SaveVersionConflictError
 from app.logging_utils import configure_logging
 from app.rate_limit import LoginRateLimiter
+from app.replay import MAX_PAYLOAD_BYTES, verify_daily_replay
 from app.schemas import (
     ErrorDetail,
     ErrorResponse,
@@ -26,6 +29,8 @@ from app.schemas import (
     SaveSlotRecord,
     UpdatePlayerSaveRequest,
     UpdateStatsRequest,
+    VerifyDailyReplayRequest,
+    VerifyDailyReplayResponse,
 )
 from app.security import (
     TokenVerificationError,
@@ -443,6 +448,67 @@ def create_app(
             hasSave=True,
             saveVersion=saved.save_version,
             updatedAt=saved.updated_at,
+        )
+
+    @app.post("/v1/daily/verify", response_model=VerifyDailyReplayResponse, tags=["Daily"])
+    async def verify_daily_run(
+        request: Request,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> VerifyDailyReplayResponse:
+        raw_body = await request.body()
+        if len(raw_body) > MAX_PAYLOAD_BYTES:
+            _raise_api_error(
+                status_code=413,
+                code="REPLAY_PAYLOAD_TOO_LARGE",
+                message=f"Replay payload exceeds {MAX_PAYLOAD_BYTES} bytes.",
+                retryable=False,
+            )
+
+        try:
+            raw_payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="INVALID_REPLAY_JSON",
+                message="Replay body must be valid UTF-8 JSON.",
+                retryable=False,
+            )
+
+        if not isinstance(raw_payload, dict):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="INVALID_REPLAY_JSON",
+                message="Replay JSON must be an object.",
+                retryable=False,
+            )
+
+        try:
+            validated = VerifyDailyReplayRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_REPLAY_SCHEMA",
+                message=f"Invalid replay payload schema: {exc.error_count()} validation error(s).",
+                retryable=False,
+            )
+
+        result = verify_daily_replay(validated.model_dump(), raw_byte_length=len(raw_body))
+        container.logger.info(
+            "Verified daily replay for playerId=%s utcDay=%s accepted=%s reason=%s",
+            player.player_id,
+            result.utc_day,
+            result.accepted,
+            result.reason,
+        )
+        return VerifyDailyReplayResponse(
+            accepted=result.accepted,
+            utcDay=result.utc_day,
+            seed=result.seed,
+            reason=result.reason,
+            eventsCount=result.events_count,
+            checkpointsCount=result.checkpoints_count,
+            finalDigest=result.final_digest,
         )
 
     return app
