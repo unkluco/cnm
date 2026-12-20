@@ -1,0 +1,40 @@
+<linker>
+  <!-- Preserve JsonUtility DTOs and offline daily submission queue types under IL2CPP stripping. -->
+  <assembly fullname="LightSouls.Account">
+    <type fullname="LightSouls.Account.RegisterRequestDto" preserve="all"/>
+    <type fullname="LightSouls.Account.RegisterResponseDto" preserve="all"/>
+    <type fullname="LightSouls.Account.LoginRequestDto" preserve="all"/>
+    <type fullname="LightSouls.Account.LoginPlayerDto" preserve="all"/>
+    <type fullname="LightSouls.Account.LoginResponseDto" preserve="all"/>
+    <type fullname="LightSouls.Account.PlayerStatsDto" preserve="all"/>
+    <type fullname="LightSouls.Account.PlayerProfileDto" preserve="all"/>
+    <type fullname="LightSouls.Account.UpdateStatsRequestDto" preserve="all"/>
+    <type fullname="LightSouls.Account.SaveSlotRecordDto" preserve="all"/>
+    <type fullname="LightSouls.Account.UpdatePlayerSaveRequestDto" preserve="all"/>
+    <type fullname="LightSouls.Account.PlayerSaveDto" preserve="all"/>
+    <type fullname="LightSouls.Account.ErrorDetailDto" preserve="all"/>
+    <type fullname="LightSouls.Account.ErrorResponseDto" preserve="all"/>
+    <type fullname="LightSouls.Account.DailySubmitResponseDto" preserve="all"/>
+    <type fullname="LightSouls.Account.DailyLeaderboardEntryDto" preserve="all"/>
+    <type fullname="LightSouls.Account.DailyLeaderboardResponseDto" preserve="all"/>
+    <type fullname="LightSouls.Account.DailyQueuedSubmission" preserve="all"/>
+    <type fullname="LightSouls.Account.DailySubmissionQueueFile" preserve="all"/>
+  </assembly>
+
+  <!-- Preserve deterministic replay hash-chain serialization models. -->
+  <assembly fullname="LightSouls.Game">
+    <type fullname="LightSouls.Game.Replay.ReplayEvent" preserve="all"/>
+    <type fullname="LightSouls.Game.Replay.RoomCheckpoint" preserve="all"/>
+    <type fullname="LightSouls.Game.Replay.RunReplayLog" preserve="all"/>
+  </assembly>
+
+  <!-- Preserve rune model metadata and binary open-set profile loader types. -->
+  <assembly fullname="LightSouls.Combat">
+    <type fullname="LightSouls.Combat.Runes.RuneModelInfo" preserve="all"/>
+    <type fullname="LightSouls.Combat.Runes.RuneClassifier" preserve="all"/>
+    <type fullname="LightSouls.Combat.Runes.RuneOpenSetProfileLoader" preserve="all"/>
+  </assembly>
+
+  <!-- Sentis / Unity Inference Engine runtime operators and model deserialization. -->
+  <assembly fullname="Unity.InferenceEngine" preserve="all"/>
+</linker>
