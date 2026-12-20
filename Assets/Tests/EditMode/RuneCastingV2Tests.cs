@@ -191,6 +191,61 @@ namespace LightSouls.MapGeneration.Tests
         }
 
         [Test]
+        public void RuneV2RecognitionOptionsDefaultsAndCustomValues()
+        {
+            RuneV2RecognitionOptions defaults = RuneV2RecognitionOptions.Default;
+            Assert.IsFalse(defaults.EnableGeometricPrefilter);
+            Assert.AreEqual(0.135f, defaults.MaxGeometricDistance, 1e-5f);
+            Assert.AreEqual(RuneRecognitionDefaults.GameplayThreshold, defaults.OpenSet.CosineThreshold, 1e-5f);
+            Assert.AreEqual(RuneRecognitionDefaults.Margin, defaults.OpenSet.CosineMargin, 1e-5f);
+
+            var openSet = RuneOpenSetOptions.Default;
+            openSet.CosineThreshold = 0.85f;
+            var custom = new RuneV2RecognitionOptions(true, 0.14f, openSet);
+            Assert.IsTrue(custom.EnableGeometricPrefilter);
+            Assert.AreEqual(0.14f, custom.MaxGeometricDistance, 1e-5f);
+            Assert.AreEqual(0.85f, custom.OpenSet.CosineThreshold, 1e-5f);
+        }
+
+        [Test, Timeout(180000)]
+        public void Float16ClassifierInitializesAndPrefilterShortCircuitsScribble()
+        {
+            RuneClassifier fp16 = null;
+            try
+            {
+                fp16 = new RuneClassifier(RuneBackend.Cpu, true);
+                Assert.IsTrue(fp16.IsFloat16Quantized);
+                Assert.AreEqual(RuneBackend.Cpu, fp16.Backend);
+
+                // Threshold 0.08 rejects the synthetic scribble before Sentis while passing canonical glyphs.
+                var options = new RuneV2RecognitionOptions(true, 0.08f, RuneOpenSetOptions.Default);
+
+                var scribble = new[]
+                {
+                    new Vector2(0.12f, 0.15f), new Vector2(0.88f, 0.78f),
+                    new Vector2(0.22f, 0.85f), new Vector2(0.74f, 0.18f),
+                    new Vector2(0.15f, 0.55f), new Vector2(0.84f, 0.42f),
+                    new Vector2(0.46f, 0.90f), new Vector2(0.58f, 0.12f)
+                };
+                RuneMatch rejected = fp16.RecognizeSyncWithPrefilter(scribble, RuneReferenceBank.AllMask, options);
+                Assert.AreEqual(RuneRecognitionStatus.BelowThreshold, rejected.Status);
+                Assert.AreEqual(0f, rejected.Milliseconds, 1e-5f, "Prefilter must skip Sentis inference.");
+
+                RuneMatch tooShort = fp16.RecognizeSyncWithPrefilter(new[] { new Vector2(0.5f, 0.5f) }, RuneReferenceBank.AllMask, options);
+                Assert.AreEqual(RuneRecognitionStatus.TooShort, tooShort.Status);
+
+                RuneMatch accepted = fp16.RecognizeSyncWithPrefilter(RuneGlyphs.Example(RuneGlyph.Slash), RuneReferenceBank.AllMask, options);
+                Assert.AreEqual(RuneRecognitionStatus.Accepted, accepted.Status, accepted.Score.ToString("F4"));
+                Assert.AreEqual(RuneGlyph.Slash, accepted.Glyph);
+                Assert.Greater(accepted.Milliseconds, 0f);
+            }
+            finally
+            {
+                if (fp16 != null) fp16.Dispose();
+            }
+        }
+
+        [Test]
         public void RuneSkillCatalogRegressionKeepsOneHundredEightyWeaponActionsPlusDash()
         {
             Assert.AreEqual(45, RuneSkillCatalog.WeaponCount);
