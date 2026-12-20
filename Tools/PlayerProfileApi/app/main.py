@@ -3,17 +3,25 @@ from datetime import datetime, timezone
 import json
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from app.adafruit import AdafruitError, AdafruitIOClient
 from app.config import Settings, get_settings
-from app.database import DuplicateUsernameError, PlayerDatabase, PlayerRecord, SaveVersionConflictError
+from app.database import (
+    DailyDigestConflictError,
+    DuplicateUsernameError,
+    PlayerDatabase,
+    PlayerRecord,
+    SaveVersionConflictError,
+)
 from app.logging_utils import configure_logging
 from app.rate_limit import LoginRateLimiter
-from app.replay import MAX_PAYLOAD_BYTES, verify_daily_replay
+from app.replay import MAX_PAYLOAD_BYTES, _is_valid_utc_day, verify_daily_replay
 from app.schemas import (
+    DailyLeaderboardEntryResponse,
+    DailyLeaderboardResponse,
     ErrorDetail,
     ErrorResponse,
     HealthResponse,
@@ -27,6 +35,7 @@ from app.schemas import (
     RegisterResponse,
     SCHEMA_VERSION,
     SaveSlotRecord,
+    SubmitDailyReplayResponse,
     UpdatePlayerSaveRequest,
     UpdateStatsRequest,
     VerifyDailyReplayRequest,
@@ -450,12 +459,7 @@ def create_app(
             updatedAt=saved.updated_at,
         )
 
-    @app.post("/v1/daily/verify", response_model=VerifyDailyReplayResponse, tags=["Daily"])
-    async def verify_daily_run(
-        request: Request,
-        player: PlayerRecord = Depends(get_current_player),
-        container: AppStateContainer = Depends(get_container),
-    ) -> VerifyDailyReplayResponse:
+    async def _parse_and_verify_daily_replay(request: Request):
         raw_body = await request.body()
         if len(raw_body) > MAX_PAYLOAD_BYTES:
             _raise_api_error(
@@ -494,6 +498,15 @@ def create_app(
             )
 
         result = verify_daily_replay(validated.model_dump(), raw_byte_length=len(raw_body))
+        return validated, result
+
+    @app.post("/v1/daily/verify", response_model=VerifyDailyReplayResponse, tags=["Daily"])
+    async def verify_daily_run(
+        request: Request,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> VerifyDailyReplayResponse:
+        _, result = await _parse_and_verify_daily_replay(request)
         container.logger.info(
             "Verified daily replay for playerId=%s utcDay=%s accepted=%s reason=%s",
             player.player_id,
@@ -509,6 +522,114 @@ def create_app(
             eventsCount=result.events_count,
             checkpointsCount=result.checkpoints_count,
             finalDigest=result.final_digest,
+        )
+
+    @app.post("/v1/daily/submit", response_model=SubmitDailyReplayResponse, tags=["Daily"])
+    async def submit_daily_run(
+        request: Request,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> SubmitDailyReplayResponse:
+        validated, result = await _parse_and_verify_daily_replay(request)
+        if not result.accepted:
+            container.logger.info(
+                "Rejected daily submit for playerId=%s utcDay=%s reason=%s",
+                player.player_id,
+                result.utc_day,
+                result.reason,
+            )
+            return SubmitDailyReplayResponse(
+                accepted=False,
+                utcDay=result.utc_day,
+                seed=result.seed,
+                reason=result.reason,
+                eventsCount=result.events_count,
+                checkpointsCount=result.checkpoints_count,
+                finalDigest=result.final_digest,
+            )
+
+        score = validated.checkpoints[-1].score if validated.checkpoints else 0
+        last_event_tick = validated.events[-1].tick if validated.events else 0
+        last_checkpoint_tick = validated.checkpoints[-1].tick if validated.checkpoints else 0
+        ticks = max(last_event_tick, last_checkpoint_tick)
+
+        try:
+            saved = container.db.submit_daily_run(
+                utc_day=result.utc_day,
+                player_id=player.player_id,
+                display_name=player.display_name,
+                score=score,
+                ticks=ticks,
+                final_digest=result.final_digest,
+            )
+        except DailyDigestConflictError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_409_CONFLICT,
+                code="DAILY_DIGEST_CONFLICT",
+                message=str(exc),
+                retryable=False,
+            )
+
+        container.logger.info(
+            "Submitted daily replay for playerId=%s utcDay=%s score=%s ticks=%s best=%s rank=%s pb=%s dup=%s",
+            player.player_id,
+            saved.utc_day,
+            saved.score,
+            saved.ticks,
+            saved.best_score,
+            saved.rank,
+            saved.is_personal_best,
+            saved.duplicate,
+        )
+        return SubmitDailyReplayResponse(
+            accepted=True,
+            utcDay=result.utc_day,
+            seed=result.seed,
+            reason=result.reason,
+            eventsCount=result.events_count,
+            checkpointsCount=result.checkpoints_count,
+            finalDigest=result.final_digest,
+            score=saved.score,
+            ticks=saved.ticks,
+            bestScore=saved.best_score,
+            bestTicks=saved.best_ticks,
+            rank=saved.rank,
+            isPersonalBest=saved.is_personal_best,
+            duplicate=saved.duplicate,
+            submittedAt=saved.submitted_at,
+        )
+
+    @app.get("/v1/daily/leaderboard", response_model=DailyLeaderboardResponse, tags=["Daily"])
+    async def get_daily_leaderboard(
+        utcDay: Optional[str] = Query(default=None),
+        limit: int = Query(default=20, ge=1, le=100),
+        container: AppStateContainer = Depends(get_container),
+    ) -> DailyLeaderboardResponse:
+        target_day = utcDay if utcDay is not None else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if not _is_valid_utc_day(target_day):
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_UTC_DAY",
+                message="utcDay must be a valid YYYY-MM-DD calendar date.",
+                retryable=False,
+            )
+
+        entries = container.db.get_daily_leaderboard(target_day, limit=limit)
+        return DailyLeaderboardResponse(
+            utcDay=target_day,
+            entries=[
+                DailyLeaderboardEntryResponse(
+                    rank=entry.rank,
+                    playerId=entry.player_id,
+                    displayName=entry.display_name,
+                    bestScore=entry.best_score,
+                    bestTicks=entry.best_ticks,
+                    finalDigest=entry.final_digest,
+                    submittedAt=entry.submitted_at,
+                )
+                for entry in entries
+            ],
+            totalEntries=len(entries),
         )
 
     return app

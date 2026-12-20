@@ -1,3 +1,4 @@
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -16,6 +17,37 @@ class SaveVersionConflictError(Exception):
     def __init__(self, current_version: int) -> None:
         super().__init__(f"Save version conflict (server at v{current_version}).")
         self.current_version = current_version
+
+
+class DailyDigestConflictError(Exception):
+    """Raised when a replay finalDigest is reused with different player or run data."""
+
+
+@dataclass(frozen=True)
+class DailySubmitResult:
+    utc_day: str
+    player_id: str
+    display_name: str
+    score: int
+    ticks: int
+    best_score: int
+    best_ticks: int
+    rank: int
+    is_personal_best: bool
+    duplicate: bool
+    final_digest: str
+    submitted_at: str
+
+
+@dataclass(frozen=True)
+class DailyLeaderboardEntry:
+    rank: int
+    player_id: str
+    display_name: str
+    best_score: int
+    best_ticks: int
+    final_digest: str
+    submitted_at: str
 
 
 @dataclass(frozen=True)
@@ -88,6 +120,41 @@ class PlayerDatabase:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(player_saves);").fetchall()}
             if "save_version" not in cols:
                 conn.execute("ALTER TABLE player_saves ADD COLUMN save_version INTEGER NOT NULL DEFAULT 0;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_runs (
+                    utc_day TEXT NOT NULL,
+                    player_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    best_score INTEGER NOT NULL,
+                    best_ticks INTEGER NOT NULL,
+                    final_digest TEXT NOT NULL,
+                    submitted_at TEXT NOT NULL,
+                    PRIMARY KEY (utc_day, player_id),
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_daily_runs_leaderboard
+                ON daily_runs (utc_day, best_score DESC, best_ticks ASC, submitted_at ASC);
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_run_receipts (
+                    final_digest TEXT PRIMARY KEY,
+                    utc_day TEXT NOT NULL,
+                    player_id TEXT NOT NULL,
+                    score INTEGER NOT NULL,
+                    ticks INTEGER NOT NULL,
+                    is_personal_best INTEGER NOT NULL,
+                    submitted_at TEXT NOT NULL,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
             conn.commit()
 
     def create_player(
@@ -238,6 +305,193 @@ class PlayerDatabase:
             updated_at=updated_at,
             save_version=next_version,
         )
+
+    def submit_daily_run(
+        self,
+        utc_day: str,
+        player_id: str,
+        display_name: str,
+        score: int,
+        ticks: int,
+        final_digest: str,
+    ) -> DailySubmitResult:
+        """Idempotently record a verified daily run and atomically update the player's best score."""
+        safe_score = max(0, int(score))
+        safe_ticks = max(0, int(ticks))
+        submitted_at = datetime.now(timezone.utc).isoformat()
+
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            receipt = conn.execute(
+                """
+                SELECT utc_day, player_id, score, ticks, submitted_at
+                FROM daily_run_receipts
+                WHERE final_digest = ?;
+                """,
+                (final_digest,),
+            ).fetchone()
+
+            if receipt is not None:
+                matches = (
+                    receipt["player_id"] == player_id
+                    and receipt["utc_day"] == utc_day
+                    and int(receipt["score"]) == safe_score
+                    and int(receipt["ticks"]) == safe_ticks
+                )
+                if not matches:
+                    conn.rollback()
+                    raise DailyDigestConflictError("finalDigest already submitted with different run data.")
+
+                current = conn.execute(
+                    """
+                    SELECT display_name, best_score, best_ticks, submitted_at
+                    FROM daily_runs
+                    WHERE utc_day = ? AND player_id = ?;
+                    """,
+                    (utc_day, player_id),
+                ).fetchone()
+                conn.rollback()
+
+                if current is not None:
+                    best_score = int(current["best_score"])
+                    best_ticks = int(current["best_ticks"])
+                    rank = self._compute_daily_rank(
+                        conn, utc_day, best_score, best_ticks, current["submitted_at"]
+                    )
+                    resolved_name = current["display_name"]
+                else:
+                    best_score = safe_score
+                    best_ticks = safe_ticks
+                    rank = 0
+                    resolved_name = display_name
+
+                return DailySubmitResult(
+                    utc_day=utc_day,
+                    player_id=player_id,
+                    display_name=resolved_name,
+                    score=safe_score,
+                    ticks=safe_ticks,
+                    best_score=best_score,
+                    best_ticks=best_ticks,
+                    rank=rank,
+                    is_personal_best=False,
+                    duplicate=True,
+                    final_digest=final_digest,
+                    submitted_at=receipt["submitted_at"],
+                )
+
+            conn.execute(
+                """
+                INSERT INTO daily_run_receipts (
+                    final_digest, utc_day, player_id, score, ticks, is_personal_best, submitted_at
+                )
+                VALUES (?, ?, ?, ?, ?, 0, ?);
+                """,
+                (final_digest, utc_day, player_id, safe_score, safe_ticks, submitted_at),
+            )
+            conn.execute(
+                """
+                INSERT INTO daily_runs (
+                    utc_day, player_id, display_name, best_score, best_ticks, final_digest, submitted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(utc_day, player_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    best_score = excluded.best_score,
+                    best_ticks = excluded.best_ticks,
+                    final_digest = excluded.final_digest,
+                    submitted_at = excluded.submitted_at
+                WHERE excluded.best_score > daily_runs.best_score
+                    OR (excluded.best_score = daily_runs.best_score AND excluded.best_ticks < daily_runs.best_ticks);
+                """,
+                (utc_day, player_id, display_name, safe_score, safe_ticks, final_digest, submitted_at),
+            )
+
+            row = conn.execute(
+                """
+                SELECT display_name, best_score, best_ticks, final_digest, submitted_at
+                FROM daily_runs
+                WHERE utc_day = ? AND player_id = ?;
+                """,
+                (utc_day, player_id),
+            ).fetchone()
+            is_personal_best = row["final_digest"] == final_digest
+            if is_personal_best:
+                conn.execute(
+                    "UPDATE daily_run_receipts SET is_personal_best = 1 WHERE final_digest = ?;",
+                    (final_digest,),
+                )
+
+            best_score = int(row["best_score"])
+            best_ticks = int(row["best_ticks"])
+            rank = self._compute_daily_rank(conn, utc_day, best_score, best_ticks, row["submitted_at"])
+            conn.commit()
+
+            return DailySubmitResult(
+                utc_day=utc_day,
+                player_id=player_id,
+                display_name=row["display_name"],
+                score=safe_score,
+                ticks=safe_ticks,
+                best_score=best_score,
+                best_ticks=best_ticks,
+                rank=rank,
+                is_personal_best=is_personal_best,
+                duplicate=False,
+                final_digest=final_digest,
+                submitted_at=submitted_at,
+            )
+
+    def get_daily_leaderboard(self, utc_day: str, limit: int = 20) -> list[DailyLeaderboardEntry]:
+        """Return daily leaderboard entries ordered by score DESC, ticks ASC, submitted_at ASC."""
+        safe_limit = max(1, min(100, int(limit)))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT player_id, display_name, best_score, best_ticks, final_digest, submitted_at
+                FROM daily_runs
+                WHERE utc_day = ?
+                ORDER BY best_score DESC, best_ticks ASC, submitted_at ASC
+                LIMIT ?;
+                """,
+                (utc_day, safe_limit),
+            ).fetchall()
+
+        return [
+            DailyLeaderboardEntry(
+                rank=idx + 1,
+                player_id=row["player_id"],
+                display_name=row["display_name"],
+                best_score=int(row["best_score"]),
+                best_ticks=int(row["best_ticks"]),
+                final_digest=row["final_digest"],
+                submitted_at=row["submitted_at"],
+            )
+            for idx, row in enumerate(rows)
+        ]
+
+    @staticmethod
+    def _compute_daily_rank(
+        conn: sqlite3.Connection,
+        utc_day: str,
+        best_score: int,
+        best_ticks: int,
+        submitted_at: str,
+    ) -> int:
+        row = conn.execute(
+            """
+            SELECT 1 + COUNT(*) AS rank
+            FROM daily_runs
+            WHERE utc_day = ?
+              AND (
+                  best_score > ?
+                  OR (best_score = ? AND best_ticks < ?)
+                  OR (best_score = ? AND best_ticks = ? AND submitted_at < ?)
+              );
+            """,
+            (utc_day, best_score, best_score, best_ticks, best_score, best_ticks, submitted_at),
+        ).fetchone()
+        return int(row["rank"])
 
     @staticmethod
     def _row_to_record(row: Optional[sqlite3.Row]) -> Optional[PlayerRecord]:

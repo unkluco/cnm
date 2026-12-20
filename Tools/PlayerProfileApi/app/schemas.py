@@ -196,3 +196,43 @@ class VerifyDailyReplayResponse(BaseModel):
     eventsCount: int
     checkpointsCount: int
     finalDigest: str
+
+
+class SubmitDailyReplayResponse(BaseModel):
+    """Kết quả gửi và lưu bảng xếp hạng Daily Run."""
+
+    accepted: bool
+    utcDay: str
+    seed: int
+    reason: str
+    eventsCount: int
+    checkpointsCount: int
+    finalDigest: str
+    score: int = 0
+    ticks: int = 0
+    bestScore: int = 0
+    bestTicks: int = 0
+    rank: Optional[int] = None
+    isPersonalBest: bool = False
+    duplicate: bool = False
+    submittedAt: Optional[str] = None
+
+
+class DailyLeaderboardEntryResponse(BaseModel):
+    """Một dòng trên bảng xếp hạng Daily Run."""
+
+    rank: int
+    playerId: str
+    displayName: str
+    bestScore: int
+    bestTicks: int
+    finalDigest: str
+    submittedAt: str
+
+
+class DailyLeaderboardResponse(BaseModel):
+    """Bảng xếp hạng Daily Run theo ngày UTC."""
+
+    utcDay: str
+    entries: list[DailyLeaderboardEntryResponse] = Field(default_factory=list)
+    totalEntries: int
