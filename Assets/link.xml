@@ -17,6 +17,9 @@
     <type fullname="LightSouls.Account.DailySubmitResponseDto" preserve="all"/>
     <type fullname="LightSouls.Account.DailyLeaderboardEntryDto" preserve="all"/>
     <type fullname="LightSouls.Account.DailyLeaderboardResponseDto" preserve="all"/>
+    <type fullname="LightSouls.Account.RuneMasteryEntryDto" preserve="all"/>
+    <type fullname="LightSouls.Account.UpdatePlayerProgressionRequestDto" preserve="all"/>
+    <type fullname="LightSouls.Account.PlayerProgressionDto" preserve="all"/>
     <type fullname="LightSouls.Account.DailyQueuedSubmission" preserve="all"/>
     <type fullname="LightSouls.Account.DailySubmissionQueueFile" preserve="all"/>
   </assembly>
@@ -26,6 +29,8 @@
     <type fullname="LightSouls.Game.Replay.ReplayEvent" preserve="all"/>
     <type fullname="LightSouls.Game.Replay.RoomCheckpoint" preserve="all"/>
     <type fullname="LightSouls.Game.Replay.RunReplayLog" preserve="all"/>
+    <type fullname="LightSouls.Game.Progression.RuneMasteryRecord" preserve="all"/>
+    <type fullname="LightSouls.Game.Progression.PlayerProgressionState" preserve="all"/>
   </assembly>
 
   <!-- Preserve rune model metadata and binary open-set profile loader types. -->

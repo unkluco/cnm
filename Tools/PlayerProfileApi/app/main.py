@@ -14,6 +14,7 @@ from app.database import (
     DuplicateUsernameError,
     PlayerDatabase,
     PlayerRecord,
+    ProgressionVersionConflictError,
     SaveVersionConflictError,
 )
 from app.logging_utils import configure_logging
@@ -29,13 +30,16 @@ from app.schemas import (
     LoginResponse,
     PlayerIdentity,
     PlayerProfileResponse,
+    PlayerProgressionResponse,
     PlayerSaveResponse,
     PlayerStats,
     RegisterRequest,
     RegisterResponse,
+    RuneMasteryEntry,
     SCHEMA_VERSION,
     SaveSlotRecord,
     SubmitDailyReplayResponse,
+    UpdatePlayerProgressionRequest,
     UpdatePlayerSaveRequest,
     UpdateStatsRequest,
     VerifyDailyReplayRequest,
@@ -53,7 +57,7 @@ from app.security import (
 
 APP_VERSION = "1.0.0"
 
-_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/")
+_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/", "/v1/me/")
 
 
 class SecurityHeadersMiddleware:
@@ -667,6 +671,79 @@ def create_app(
                 for entry in entries
             ],
             totalEntries=len(entries),
+        )
+
+    @app.get("/v1/me/progression", response_model=PlayerProgressionResponse, tags=["Progression"])
+    async def get_my_progression(
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerProgressionResponse:
+        prog = container.db.get_player_progression(player.player_id)
+        if prog is None:
+            return PlayerProgressionResponse(
+                schemaVersion=SCHEMA_VERSION,
+                playerId=player.player_id,
+                hasProgression=False,
+                progressionVersion=0,
+            )
+
+        return PlayerProgressionResponse(
+            schemaVersion=SCHEMA_VERSION,
+            playerId=player.player_id,
+            roomsCleared=prog.rooms_cleared,
+            bossesDefeated=prog.bosses_defeated,
+            dailyRunsCompleted=prog.daily_runs_completed,
+            runeMastery=[RuneMasteryEntry(**item) for item in prog.rune_mastery],
+            unlockedAchievementIds=prog.unlocked_achievement_ids,
+            hasProgression=True,
+            progressionVersion=prog.progression_version,
+            updatedAt=prog.updated_at,
+        )
+
+    @app.put("/v1/me/progression", response_model=PlayerProgressionResponse, tags=["Progression"])
+    async def update_my_progression(
+        request_body: UpdatePlayerProgressionRequest,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerProgressionResponse:
+        mastery_dicts = [entry.model_dump() for entry in request_body.runeMastery]
+        try:
+            saved = container.db.upsert_player_progression(
+                player_id=player.player_id,
+                rooms_cleared=request_body.roomsCleared,
+                bosses_defeated=request_body.bossesDefeated,
+                daily_runs_completed=request_body.dailyRunsCompleted,
+                rune_mastery=mastery_dicts,
+                unlocked_achievement_ids=request_body.unlockedAchievementIds,
+                expected_version=request_body.progressionVersion,
+            )
+        except ProgressionVersionConflictError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_409_CONFLICT,
+                code="PROGRESSION_VERSION_CONFLICT",
+                message=f"Server has newer progression (v{exc.current_version}). Refresh /v1/me/progression first.",
+                retryable=False,
+            )
+
+        container.logger.info(
+            "Updated progression for playerId=%s (rooms=%s, bosses=%s, dailies=%s, v=%s)",
+            player.player_id,
+            saved.rooms_cleared,
+            saved.bosses_defeated,
+            saved.daily_runs_completed,
+            saved.progression_version,
+        )
+        return PlayerProgressionResponse(
+            schemaVersion=SCHEMA_VERSION,
+            playerId=player.player_id,
+            roomsCleared=saved.rooms_cleared,
+            bossesDefeated=saved.bosses_defeated,
+            dailyRunsCompleted=saved.daily_runs_completed,
+            runeMastery=[RuneMasteryEntry(**item) for item in saved.rune_mastery],
+            unlockedAchievementIds=saved.unlocked_achievement_ids,
+            hasProgression=True,
+            progressionVersion=saved.progression_version,
+            updatedAt=saved.updated_at,
         )
 
     return app

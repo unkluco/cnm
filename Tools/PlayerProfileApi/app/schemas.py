@@ -236,3 +236,38 @@ class DailyLeaderboardResponse(BaseModel):
     utcDay: str
     entries: list[DailyLeaderboardEntryResponse] = Field(default_factory=list)
     totalEntries: int
+
+
+class RuneMasteryEntry(BaseModel):
+    """Số lần thi triển tích lũy của một cổ ngữ."""
+
+    glyphId: str = Field(..., min_length=1, max_length=32)
+    castCount: StrictInt = Field(..., ge=0)
+
+
+class UpdatePlayerProgressionRequest(BaseModel):
+    """Payload đồng bộ meta-progression (tinh thông cổ ngữ & thành tựu)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    roomsCleared: StrictInt = Field(default=0, ge=0)
+    bossesDefeated: StrictInt = Field(default=0, ge=0)
+    dailyRunsCompleted: StrictInt = Field(default=0, ge=0)
+    runeMastery: list[RuneMasteryEntry] = Field(default_factory=list, max_length=32)
+    unlockedAchievementIds: list[str] = Field(default_factory=list, max_length=128)
+    progressionVersion: Optional[StrictInt] = Field(default=None, ge=0)
+
+
+class PlayerProgressionResponse(BaseModel):
+    """Trạng thái meta-progression mới nhất lưu trong SQLite."""
+
+    schemaVersion: int = SCHEMA_VERSION
+    playerId: str
+    roomsCleared: int = 0
+    bossesDefeated: int = 0
+    dailyRunsCompleted: int = 0
+    runeMastery: list[RuneMasteryEntry] = Field(default_factory=list)
+    unlockedAchievementIds: list[str] = Field(default_factory=list)
+    hasProgression: bool = False
+    progressionVersion: int = 0
+    updatedAt: Optional[str] = None

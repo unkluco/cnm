@@ -82,6 +82,16 @@ namespace LightSouls.Account
             return SendJsonAsync<DailyLeaderboardResponseDto>("GET", path, null, null);
         }
 
+        public Task<ApiResult<PlayerProgressionDto>> GetProgressionAsync(string accessToken)
+        {
+            return SendJsonAsync<PlayerProgressionDto>("GET", "/v1/me/progression", null, accessToken);
+        }
+
+        public Task<ApiResult<PlayerProgressionDto>> UpdateProgressionAsync(string accessToken, UpdatePlayerProgressionRequestDto progression)
+        {
+            return SendJsonAsync<PlayerProgressionDto>("PUT", "/v1/me/progression", JsonUtility.ToJson(progression), accessToken);
+        }
+
         private async Task<ApiResult<T>> SendJsonAsync<T>(string method, string path, string jsonBody, string accessToken)
         {
             if (config == null)

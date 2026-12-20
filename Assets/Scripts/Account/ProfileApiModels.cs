@@ -191,4 +191,37 @@ namespace LightSouls.Account
         public string utcDay;
         public List<DailyLeaderboardEntryDto> entries = new List<DailyLeaderboardEntryDto>();
     }
+
+    [Serializable]
+    public class RuneMasteryEntryDto
+    {
+        public string glyphId;
+        public int castCount;
+    }
+
+    [Serializable]
+    public class UpdatePlayerProgressionRequestDto
+    {
+        public int roomsCleared;
+        public int bossesDefeated;
+        public int dailyRunsCompleted;
+        public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+        public List<string> unlockedAchievementIds = new List<string>();
+        public int progressionVersion;
+    }
+
+    [Serializable]
+    public class PlayerProgressionDto
+    {
+        public int schemaVersion;
+        public string playerId;
+        public int roomsCleared;
+        public int bossesDefeated;
+        public int dailyRunsCompleted;
+        public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+        public List<string> unlockedAchievementIds = new List<string>();
+        public bool hasProgression;
+        public int progressionVersion;
+        public string updatedAt;
+    }
 }

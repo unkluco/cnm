@@ -54,6 +54,12 @@ namespace LightSouls.Account.Tests
                     : ApiResult<DailyLeaderboardResponseDto>.Ok(200, new DailyLeaderboardResponseDto { utcDay = utcDay ?? "2026-12-20" });
                 return Task.FromResult(result);
             }
+
+            public Task<ApiResult<PlayerProgressionDto>> GetProgressionAsync(string accessToken)
+                => Task.FromResult(ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
+
+            public Task<ApiResult<PlayerProgressionDto>> UpdateProgressionAsync(string accessToken, UpdatePlayerProgressionRequestDto progression)
+                => Task.FromResult(ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
         }
 
         [SetUp]

@@ -64,6 +64,28 @@ namespace LightSouls.Editor.Build
         public string generatedAtUtc;
     }
 
+    [Serializable]
+    public sealed class AssetBudgetCheckItem
+    {
+        public string name;
+        public string path;
+        public long actualBytes;
+        public long budgetBytes;
+        public bool passed;
+        public string detail;
+    }
+
+    [Serializable]
+    public sealed class AssetSizeBudgetReport
+    {
+        public string status;
+        public bool androidTargetSupported;
+        public bool linkXmlValid;
+        public bool scenesValid;
+        public AssetBudgetCheckItem[] checks;
+        public string generatedAtUtc;
+    }
+
     /// <summary>
     /// Repeatable Unity 6 build automation and BuildReport size auditor for Windows Standalone and Android dry-checks.
     /// </summary>
@@ -85,6 +107,19 @@ namespace LightSouls.Editor.Build
         {
             string defaultReport = Path.Combine(Path.GetTempPath(), "ls_wave4_build", "android-drycheck.json");
             ExecuteAndroidDryCheck(defaultReport);
+        }
+
+        [MenuItem("Light Souls/Build/Asset Size Budget Gate")]
+        public static void AssetSizeBudgetGateMenu()
+        {
+            string defaultReport = Path.Combine(Path.GetTempPath(), "ls_wave5_build", "asset-budget-gate.json");
+            ExecuteAssetSizeBudgetGate(defaultReport);
+        }
+
+        public static void AssetSizeBudgetGateCli()
+        {
+            string reportPath = GetArgValue("-buildReportJson");
+            ExecuteAssetSizeBudgetGate(reportPath);
         }
 
         public static void BuildWindowsCli()
@@ -216,6 +251,98 @@ namespace LightSouls.Editor.Build
                 string err = !linkXmlValid ? linkError : "Missing scenes or invalid Android configuration.";
                 throw new InvalidOperationException("Android dry-check failed: " + err);
             }
+        }
+
+        private static void ExecuteAssetSizeBudgetGate(string reportJsonPath)
+        {
+            const long onnxBudgetBytes = 25L * 1024L * 1024L;
+            const long lsooBudgetBytes = 64L * 1024L;
+
+            var checks = new List<AssetBudgetCheckItem>
+            {
+                CheckFileBudget("ViTTinyRune ONNX Model", "Assets/Resources/RuneCasting/ViTTinyRune.onnx", onnxBudgetBytes),
+                CheckFileBudget("LSOO Open-Set Profile", "Assets/Resources/RuneCasting/RuneOpenSetProfile.bytes", lsooBudgetBytes),
+                CheckFileBudget("LSRU Reference Bank", "Assets/Resources/RuneCasting/RuneReferences.bytes", 256L * 1024L)
+            };
+
+            bool linkXmlValid = ValidateLinkXml("Assets/link.xml", out string linkError);
+            string[] scenes = GetEnabledScenes(out string[] missingScenes);
+            bool scenesValid = scenes.Length > 0 && missingScenes.Length == 0;
+            bool androidSupported = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.Android, BuildTarget.Android);
+
+            checks.Add(new AssetBudgetCheckItem
+            {
+                name = "IL2CPP link.xml",
+                path = "Assets/link.xml",
+                actualBytes = File.Exists("Assets/link.xml") ? new FileInfo("Assets/link.xml").Length : 0,
+                budgetBytes = 64L * 1024L,
+                passed = linkXmlValid,
+                detail = linkXmlValid ? "Valid XML" : linkError
+            });
+
+            bool allPassed = linkXmlValid && scenesValid;
+            for (int i = 0; i < checks.Count; i++)
+            {
+                if (!checks[i].passed)
+                {
+                    allPassed = false;
+                }
+            }
+
+            var report = new AssetSizeBudgetReport
+            {
+                status = allPassed ? "OK" : "FAILED",
+                androidTargetSupported = androidSupported,
+                linkXmlValid = linkXmlValid,
+                scenesValid = scenesValid,
+                checks = checks.ToArray(),
+                generatedAtUtc = DateTime.UtcNow.ToString("O")
+            };
+
+            if (!string.IsNullOrWhiteSpace(reportJsonPath))
+            {
+                string dir = Path.GetDirectoryName(reportJsonPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                File.WriteAllText(reportJsonPath, JsonUtility.ToJson(report, true));
+            }
+
+            Debug.Log($"[LightSoulsBuildPipeline] AssetSizeBudgetGate status={report.status} androidSupported={androidSupported} scenes={scenes.Length} missing={missingScenes.Length}");
+
+            if (!allPassed)
+            {
+                throw new InvalidOperationException("AssetSizeBudgetGate failed. See JSON report for details.");
+            }
+        }
+
+        private static AssetBudgetCheckItem CheckFileBudget(string name, string path, long budgetBytes)
+        {
+            if (!File.Exists(path))
+            {
+                return new AssetBudgetCheckItem
+                {
+                    name = name,
+                    path = path,
+                    actualBytes = 0,
+                    budgetBytes = budgetBytes,
+                    passed = false,
+                    detail = "File missing"
+                };
+            }
+
+            long size = new FileInfo(path).Length;
+            bool ok = size > 0 && size <= budgetBytes;
+            return new AssetBudgetCheckItem
+            {
+                name = name,
+                path = path,
+                actualBytes = size,
+                budgetBytes = budgetBytes,
+                passed = ok,
+                detail = ok ? "Within budget" : $"Size {size} exceeds budget {budgetBytes}"
+            };
         }
 
         private static BuildAuditReport BuildAuditFromReport(

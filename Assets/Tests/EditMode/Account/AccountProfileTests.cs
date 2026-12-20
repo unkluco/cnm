@@ -76,6 +76,18 @@ namespace LightSouls.Account.Tests
                 TotalCalls++;
                 return Task.FromResult(ApiResult<DailyLeaderboardResponseDto>.Ok(200, new DailyLeaderboardResponseDto { utcDay = utcDay ?? string.Empty }));
             }
+
+            public Task<ApiResult<PlayerProgressionDto>> GetProgressionAsync(string accessToken)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
+            }
+
+            public Task<ApiResult<PlayerProgressionDto>> UpdateProgressionAsync(string accessToken, UpdatePlayerProgressionRequestDto progression)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
+            }
         }
 
         [SetUp]

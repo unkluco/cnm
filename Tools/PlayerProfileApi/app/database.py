@@ -27,6 +27,28 @@ class DailyDigestConflictError(Exception):
     """Raised when a replay finalDigest is reused with different player or run data."""
 
 
+class ProgressionVersionConflictError(Exception):
+    """Raised when an incoming progression update is older than the server version."""
+
+    def __init__(self, current_version: int) -> None:
+        super().__init__(f"Progression version conflict (server at v{current_version}).")
+        self.current_version = current_version
+
+
+@dataclass(frozen=True)
+class PlayerProgressionRecord:
+    """Monotonic meta-progression (rune mastery & achievements) stored in SQLite."""
+
+    player_id: str
+    rooms_cleared: int
+    bosses_defeated: int
+    daily_runs_completed: int
+    rune_mastery: list[dict[str, Any]]
+    unlocked_achievement_ids: list[str]
+    updated_at: str
+    progression_version: int = 0
+
+
 @dataclass(frozen=True)
 class DailySubmitResult:
     utc_day: str
@@ -189,6 +211,21 @@ class PlayerDatabase:
                     ticks INTEGER NOT NULL,
                     is_personal_best INTEGER NOT NULL,
                     submitted_at TEXT NOT NULL,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS player_progression (
+                    player_id TEXT PRIMARY KEY,
+                    rooms_cleared INTEGER NOT NULL DEFAULT 0,
+                    bosses_defeated INTEGER NOT NULL DEFAULT 0,
+                    daily_runs_completed INTEGER NOT NULL DEFAULT 0,
+                    rune_mastery_json TEXT NOT NULL DEFAULT '[]',
+                    achievements_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL,
+                    progression_version INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
                 );
                 """
@@ -505,6 +542,163 @@ class PlayerDatabase:
             )
             for idx, row in enumerate(rows)
         ]
+
+    def get_player_progression(self, player_id: str) -> Optional[PlayerProgressionRecord]:
+        """Return latest meta-progression record for a player, or None if not yet created."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT player_id, rooms_cleared, bosses_defeated, daily_runs_completed,
+                       rune_mastery_json, achievements_json, updated_at, progression_version
+                FROM player_progression
+                WHERE player_id = ?;
+                """,
+                (player_id,),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        try:
+            mastery = json.loads(row["rune_mastery_json"])
+            if not isinstance(mastery, list):
+                mastery = []
+        except json.JSONDecodeError:
+            mastery = []
+
+        try:
+            achievements = json.loads(row["achievements_json"])
+            if not isinstance(achievements, list):
+                achievements = []
+        except json.JSONDecodeError:
+            achievements = []
+
+        return PlayerProgressionRecord(
+            player_id=row["player_id"],
+            rooms_cleared=max(0, int(row["rooms_cleared"])),
+            bosses_defeated=max(0, int(row["bosses_defeated"])),
+            daily_runs_completed=max(0, int(row["daily_runs_completed"])),
+            rune_mastery=mastery,
+            unlocked_achievement_ids=[str(x) for x in achievements if x],
+            updated_at=row["updated_at"],
+            progression_version=max(0, int(row["progression_version"])),
+        )
+
+    def upsert_player_progression(
+        self,
+        player_id: str,
+        rooms_cleared: int,
+        bosses_defeated: int,
+        daily_runs_completed: int,
+        rune_mastery: list[dict[str, Any]],
+        unlocked_achievement_ids: list[str],
+        expected_version: Optional[int] = None,
+    ) -> PlayerProgressionRecord:
+        """Persist meta-progression with OCC version check and monotonic server-side max-merge."""
+        safe_rooms = max(0, int(rooms_cleared))
+        safe_bosses = max(0, int(bosses_defeated))
+        safe_dailies = max(0, int(daily_runs_completed))
+        updated_at = datetime.now(timezone.utc).isoformat()
+
+        def _write(conn: sqlite3.Connection) -> PlayerProgressionRecord:
+            existing = conn.execute(
+                """
+                SELECT rooms_cleared, bosses_defeated, daily_runs_completed,
+                       rune_mastery_json, achievements_json, progression_version
+                FROM player_progression
+                WHERE player_id = ?;
+                """,
+                (player_id,),
+            ).fetchone()
+
+            current_version = max(0, int(existing["progression_version"])) if existing is not None else 0
+            if expected_version is not None and current_version > expected_version:
+                raise ProgressionVersionConflictError(current_version)
+
+            merged_rooms = safe_rooms
+            merged_bosses = safe_bosses
+            merged_dailies = safe_dailies
+            mastery_map: dict[str, int] = {}
+            achievement_set: dict[str, None] = {}
+
+            if existing is not None:
+                merged_rooms = max(merged_rooms, max(0, int(existing["rooms_cleared"])))
+                merged_bosses = max(merged_bosses, max(0, int(existing["bosses_defeated"])))
+                merged_dailies = max(merged_dailies, max(0, int(existing["daily_runs_completed"])))
+                try:
+                    prev_mastery = json.loads(existing["rune_mastery_json"])
+                    if isinstance(prev_mastery, list):
+                        for entry in prev_mastery:
+                            if isinstance(entry, dict) and entry.get("glyphId"):
+                                gid = str(entry["glyphId"]).strip().lower()
+                                mastery_map[gid] = max(mastery_map.get(gid, 0), max(0, int(entry.get("castCount", 0))))
+                except json.JSONDecodeError:
+                    pass
+                try:
+                    prev_ach = json.loads(existing["achievements_json"])
+                    if isinstance(prev_ach, list):
+                        for aid in prev_ach:
+                            if aid:
+                                achievement_set[str(aid).strip()] = None
+                except json.JSONDecodeError:
+                    pass
+
+            for entry in rune_mastery:
+                gid = str(entry.get("glyphId", "")).strip().lower()
+                if gid:
+                    mastery_map[gid] = max(mastery_map.get(gid, 0), max(0, int(entry.get("castCount", 0))))
+
+            for aid in unlocked_achievement_ids:
+                cleaned = str(aid).strip()
+                if cleaned:
+                    achievement_set[cleaned] = None
+
+            merged_mastery = [
+                {"glyphId": gid, "castCount": count}
+                for gid, count in sorted(mastery_map.items())
+            ]
+            merged_achievements = list(achievement_set.keys())
+            next_version = max(current_version, expected_version or 0) + 1
+
+            conn.execute(
+                """
+                INSERT INTO player_progression (
+                    player_id, rooms_cleared, bosses_defeated, daily_runs_completed,
+                    rune_mastery_json, achievements_json, updated_at, progression_version
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(player_id) DO UPDATE SET
+                    rooms_cleared = excluded.rooms_cleared,
+                    bosses_defeated = excluded.bosses_defeated,
+                    daily_runs_completed = excluded.daily_runs_completed,
+                    rune_mastery_json = excluded.rune_mastery_json,
+                    achievements_json = excluded.achievements_json,
+                    updated_at = excluded.updated_at,
+                    progression_version = excluded.progression_version;
+                """,
+                (
+                    player_id,
+                    merged_rooms,
+                    merged_bosses,
+                    merged_dailies,
+                    json.dumps(merged_mastery, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(merged_achievements, separators=(",", ":"), ensure_ascii=False),
+                    updated_at,
+                    next_version,
+                ),
+            )
+            return PlayerProgressionRecord(
+                player_id=player_id,
+                rooms_cleared=merged_rooms,
+                bosses_defeated=merged_bosses,
+                daily_runs_completed=merged_dailies,
+                rune_mastery=merged_mastery,
+                unlocked_achievement_ids=merged_achievements,
+                updated_at=updated_at,
+                progression_version=next_version,
+            )
+
+        return self._run_write_tx(_write)
 
     @staticmethod
     def _compute_daily_rank(
