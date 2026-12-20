@@ -97,22 +97,22 @@ namespace LightSouls.Editor.Build
         [MenuItem("Light Souls/Build/Windows x64 (Release)")]
         public static void BuildWindowsMenu()
         {
-            string defaultOutput = Path.Combine(Path.GetTempPath(), "ls_wave4_build", "LightSouls.exe");
-            string defaultReport = Path.Combine(Path.GetTempPath(), "ls_wave4_build", "build-report.json");
+            string defaultOutput = Path.Combine(Path.GetTempPath(), "LightSoulsBuild", "LightSouls.exe");
+            string defaultReport = Path.Combine(Path.GetTempPath(), "LightSoulsBuild", "build-report.json");
             ExecuteWindowsBuild(defaultOutput, defaultReport, false);
         }
 
         [MenuItem("Light Souls/Build/Android Dry-Check")]
         public static void BuildAndroidDryCheckMenu()
         {
-            string defaultReport = Path.Combine(Path.GetTempPath(), "ls_wave4_build", "android-drycheck.json");
+            string defaultReport = Path.Combine(Path.GetTempPath(), "LightSoulsBuild", "android-drycheck.json");
             ExecuteAndroidDryCheck(defaultReport);
         }
 
         [MenuItem("Light Souls/Build/Asset Size Budget Gate")]
         public static void AssetSizeBudgetGateMenu()
         {
-            string defaultReport = Path.Combine(Path.GetTempPath(), "ls_wave5_build", "asset-budget-gate.json");
+            string defaultReport = Path.Combine(Path.GetTempPath(), "LightSoulsBuild", "asset-budget-gate.json");
             ExecuteAssetSizeBudgetGate(defaultReport);
         }
 
@@ -127,7 +127,7 @@ namespace LightSouls.Editor.Build
             string outputPath = GetArgValue("-buildOutput");
             if (string.IsNullOrWhiteSpace(outputPath))
             {
-                outputPath = Path.Combine(Path.GetTempPath(), "ls_wave4_build", "LightSouls.exe");
+                outputPath = Path.Combine(Path.GetTempPath(), "LightSoulsBuild", "LightSouls.exe");
             }
 
             string reportPath = GetArgValue("-buildReportJson");

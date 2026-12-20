@@ -125,7 +125,7 @@ namespace LightSouls.Stability.Tests
             Assert.IsFalse(telemetryOverlay.IsVisible);
 
             Assert.AreEqual(1f, Time.timeScale, 1e-4f);
-            Assert.IsEmpty(_exceptions, "Unhandled exceptions while coexisting Wave 1-6 systems:\n" + string.Join("\n", _exceptions));
+            Assert.IsEmpty(_exceptions, "Unhandled exceptions while coexisting runtime systems:\n" + string.Join("\n", _exceptions));
         }
     }
 }
