@@ -60,6 +60,43 @@ namespace LightSouls.Account
             return SendJsonAsync<PlayerSaveDto>("PUT", "/me/save", JsonUtility.ToJson(save), accessToken);
         }
 
+        public Task<ApiResult<DailySubmitResponseDto>> SubmitDailyReplayAsync(string accessToken, string rawReplayJson)
+        {
+            if (string.IsNullOrWhiteSpace(rawReplayJson))
+            {
+                return Task.FromResult(ApiResult<DailySubmitResponseDto>.Fail(0, "EMPTY_REPLAY", "Replay JSON payload is empty.", false));
+            }
+
+            return SendJsonAsync<DailySubmitResponseDto>("POST", "/v1/daily/submit", rawReplayJson, accessToken);
+        }
+
+        public Task<ApiResult<DailyLeaderboardResponseDto>> GetDailyLeaderboardAsync(string utcDay = null, int limit = 20)
+        {
+            int clampedLimit = Mathf.Clamp(limit, 1, 100);
+            string path = $"/v1/daily/leaderboard?limit={clampedLimit}";
+            if (!string.IsNullOrWhiteSpace(utcDay))
+            {
+                path += "&utcDay=" + Uri.EscapeDataString(utcDay.Trim());
+            }
+
+            return SendJsonAsync<DailyLeaderboardResponseDto>("GET", path, null, null);
+        }
+
+        public Task<ApiResult<PlayerProgressionDto>> GetProgressionAsync(string accessToken)
+        {
+            return SendJsonAsync<PlayerProgressionDto>("GET", "/v1/me/progression", null, accessToken);
+        }
+
+        public Task<ApiResult<PlayerProgressionDto>> UpdateProgressionAsync(string accessToken, UpdatePlayerProgressionRequestDto progression)
+        {
+            return SendJsonAsync<PlayerProgressionDto>("PUT", "/v1/me/progression", JsonUtility.ToJson(progression), accessToken);
+        }
+
+        public Task<ApiResult<TelemetryBatchResponseDto>> PostTelemetryBatchAsync(string accessToken, TelemetryBatchRequestDto batch)
+        {
+            return SendJsonAsync<TelemetryBatchResponseDto>("POST", "/v1/telemetry/events", JsonUtility.ToJson(batch), accessToken);
+        }
+
         private async Task<ApiResult<T>> SendJsonAsync<T>(string method, string path, string jsonBody, string accessToken)
         {
             if (config == null)

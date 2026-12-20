@@ -1,5 +1,6 @@
 using System.Collections;
 using UnityEngine;
+using UnityEngine.AI;
 using LightSouls.Combat.Weapons;
 using LightSouls.Combat.Effects;
 using LightSouls.Common;
@@ -33,6 +34,12 @@ namespace LightSouls.Combat.Enemies
                 return;
             }
 
+            if (HasActiveDirector)
+            {
+                HandleDirectedBehavior(distanceToPlayer);
+                return;
+            }
+
             if (distanceToPlayer < fleeDistance)
             {
                 // Người chơi áp sát quá gần: Lùi lại để giữ khoảng cách an toàn (Kiting)
@@ -58,6 +65,70 @@ namespace LightSouls.Combat.Enemies
             else
             {
                 // Ở cự ly bắn lý tưởng: dừng lại, nhắm và bắn
+                if (_agent != null && _agent.isOnNavMesh)
+                {
+                    _agent.isStopped = true;
+                }
+
+                LookAtPlayer();
+
+                if (Time.time >= _lastAttackTime + attackCooldown)
+                {
+                    ExecuteAttack();
+                }
+            }
+        }
+
+        private void HandleDirectedBehavior(float distanceToPlayer)
+        {
+            if (!_directorAdapter.HasToken)
+            {
+                Vector3 dest = _directorAdapter.TryGetNavigationTarget(_agent, _playerTransform.position, out Vector3 slotDest)
+                    ? slotDest
+                    : _playerTransform.position;
+
+                Vector3 toSlot = dest - transform.position;
+                toSlot.y = 0f;
+                if (toSlot.sqrMagnitude <= 0.45f * 0.45f)
+                {
+                    if (_agent != null && _agent.isOnNavMesh)
+                    {
+                        _agent.isStopped = true;
+                    }
+                }
+                else
+                {
+                    MoveToDirectedDestination(dest);
+                }
+
+                LookAtPlayer();
+                return;
+            }
+
+            bool pathBlocked = _agent != null &&
+                               _agent.isOnNavMesh &&
+                               !_agent.pathPending &&
+                               _agent.pathStatus != NavMeshPathStatus.PathComplete;
+            if ((pathBlocked || _directorAdapter.Context.IsStalled) &&
+                _directorAdapter.TryGetNavigationTarget(_agent, _playerTransform.position, out Vector3 recoveryDest))
+            {
+                MoveToDirectedDestination(recoveryDest);
+                LookAtPlayer();
+                return;
+            }
+
+            if (distanceToPlayer < fleeDistance)
+            {
+                Vector3 fleeDir = (transform.position - _playerTransform.position).normalized;
+                MoveToDirectedDestination(transform.position + fleeDir * 3.0f);
+                LookAtPlayer();
+            }
+            else if (distanceToPlayer > attackRange)
+            {
+                MoveToDirectedDestination(_playerTransform.position);
+            }
+            else
+            {
                 if (_agent != null && _agent.isOnNavMesh)
                 {
                     _agent.isStopped = true;
@@ -101,7 +172,7 @@ namespace LightSouls.Combat.Enemies
                 yield return null;
             }
             ClearWarning();
-            if (IsDead || IsStunned || IsCharmed || _playerTransform == null || !isActiveAndEnabled) { ResetPose(); yield break; }
+            if (IsDead || IsStunned || IsCharmed || _playerTransform == null || !isActiveAndEnabled) { ResetPose(); NotifyDirectorAttackCompleted(); yield break; }
 
             // Xác định hướng bắn về phía ngực Người chơi
             Vector3 spawnPos = muzzlePoint != null 
@@ -164,10 +235,11 @@ namespace LightSouls.Combat.Enemies
             _isFiring = false;
             _isAttackingLimbAnim = false;
             fireRoutine=null;
+            NotifyDirectorAttackCompleted();
         }
 
         private void ResetPose(){if(visualStaff!=null&&_isFiring)visualStaff.localRotation=staffRest;_isFiring=false;_isAttackingLimbAnim=false;fireRoutine=null;}
-        protected override void CancelPendingAttack(){if(fireRoutine!=null)StopCoroutine(fireRoutine);ClearWarning();ResetPose();}
+        protected override void CancelPendingAttack(){if(fireRoutine!=null)StopCoroutine(fireRoutine);ClearWarning();ResetPose();NotifyDirectorAttackCompleted();}
 
         private void GetAimLane(out Vector3 start, out Vector3 end)
         {

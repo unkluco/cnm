@@ -21,6 +21,7 @@ namespace LightSouls.Combat.UI
         private static void Reset()
         {
             Dispose();warmingStarted=false;
+            RuneCastingHud.ResetActiveInstance();
             Application.quitting-=Dispose;Application.quitting+=Dispose;
         }
 
@@ -60,10 +61,16 @@ namespace LightSouls.Combat.UI
         private RuneGesturePad pad;
         private readonly Card[] cards=new Card[RuneSkillCatalog.SkillsPerWeapon];
         private bool flexible,processing,hadSurface;
-        private float messageUntil,lastRefresh;
+        private bool useOpenSetProfile,openSetProfileAttempted;
+        private LoadedOpenSetProfile loadedOpenSetProfile;
+        private float messageUntil,lastRefresh,nextLiveHintTime;
+        private string lastLiveHintTitle=string.Empty;
         private int requestToken,pendingRevision;
         private WeaponDataSO pendingWeapon;
         private bool pendingCanceled;
+
+        public static RuneCastingHud ActiveInstance{get;private set;}
+        internal static void ResetActiveInstance(){ActiveInstance=null;}
 
         private sealed class Card
         {
@@ -79,9 +86,38 @@ namespace LightSouls.Combat.UI
         public int VisibleSkillCount=>shownKit.Count;
         public bool IsProcessing=>processing;
         public RuneMatch LastMatch{get;private set;}
+        public RuneFeedbackMessage LastFeedback{get;private set;}
+        public string CurrentStatusText=>status!=null?status.text:string.Empty;
         public bool LastCastSucceeded{get;private set;}
+        public bool UseOpenSetProfile=>useOpenSetProfile;
+        public bool OpenSetProfileActive=>useOpenSetProfile&&loadedOpenSetProfile.IsValid;
         public float Threshold=>flexible?RuneRecognitionDefaults.FlexibleThreshold:RuneRecognitionDefaults.StrictThreshold;
         public bool CanBeginStroke=>Combat!=null&&Combat.RuneInputReady&&!processing&&!RuneInferenceRuntime.Busy;
+
+        private void Awake(){ActiveInstance=this;}
+        private void OnEnable(){ActiveInstance=this;}
+
+        public void SetOpenSetProfileEnabled(bool enabled)
+        {
+            useOpenSetProfile=enabled;
+            if(enabled&&!openSetProfileAttempted)EnsureOpenSetProfileLoaded();
+        }
+
+        private bool EnsureOpenSetProfileLoaded()
+        {
+            if(loadedOpenSetProfile.IsValid)return true;
+            if(openSetProfileAttempted)return false;
+            openSetProfileAttempted=true;
+            if(!RuneOpenSetProfileLoader.TryLoadFromResources(out loadedOpenSetProfile,out string err))
+            {
+                Debug.LogWarning("Rune open-set profile unavailable: "+err);
+                return false;
+            }
+            return loadedOpenSetProfile.IsValid;
+        }
+
+        private static string FormatFeedbackText(RuneFeedbackMessage fb)=>
+            string.IsNullOrEmpty(fb.Hint)?fb.Title:fb.Title+" · "+fb.Hint;
 
         public static RuneCastingHud Create(Transform safeArea,GameObject attack,Text attackLabel,RectTransform dash,RectTransform interact)
         {
@@ -230,7 +266,22 @@ namespace LightSouls.Combat.UI
             {
                 ShowStatus(RuneInferenceRuntime.Busy||processing?"Đang đọc ấn…":"Chưa thể thi triển",DarkFantasyTheme.Muted,.5f);return false;
             }
+            lastLiveHintTitle=string.Empty;nextLiveHintTime=0f;
             LastCastSucceeded=false;ShowStatus("Thả tay để thi triển",Teal,10f);return true;
+        }
+
+        internal void ResetLiveStrokeHint(){lastLiveHintTitle=string.Empty;nextLiveHintTime=0f;}
+
+        internal void UpdateLiveStrokeHint(IReadOnlyList<Vector2> points)
+        {
+            if(points==null||points.Count<6||Combat==null||processing||Time.unscaledTime<nextLiveHintTime)return;
+            nextLiveHintTime=Time.unscaledTime+.12f;
+            RuneFeedbackMessage hint=RuneFeedbackFormatter.FormatLiveStrokeHint(points,RuneReferenceBank.Mask(Combat.CurrentRuneSkills));
+            if(!string.IsNullOrEmpty(hint.Title)&&hint.Title!=lastLiveHintTitle)
+            {
+                lastLiveHintTitle=hint.Title;
+                ShowStatus(FormatFeedbackText(hint),Teal,10f);
+            }
         }
 
         internal bool CanContinueStroke(int revision,WeaponDataSO weapon)=>Combat!=null&&Combat.RuneInputReady&&
@@ -249,7 +300,9 @@ namespace LightSouls.Combat.UI
             if(!CanContinueStroke(revision,weapon)||processing||RuneInferenceRuntime.Busy){pad.ClearInk();return false;}
             if(!RuneRasterizer.IsValid(points))
             {
-                LastMatch=new RuneMatch(RuneRecognitionStatus.TooShort);pad.Tint(Reject);ShowStatus("Nét vẽ quá ngắn",Reject,1.3f);return false;
+                LastMatch=new RuneMatch(RuneRecognitionStatus.TooShort);
+                LastFeedback=RuneFeedbackFormatter.FormatMatch(LastMatch);
+                pad.Tint(Reject);ShowStatus(FormatFeedbackText(LastFeedback),Reject,1.4f);return false;
             }
             processing=true;pendingCanceled=false;pendingRevision=revision;pendingWeapon=weapon;int token=++requestToken;
             ShowStatus("Đang đọc ấn…",Teal,10f);
@@ -259,13 +312,29 @@ namespace LightSouls.Combat.UI
         private async void Analyze(IReadOnlyList<Vector2> points,int revision,WeaponDataSO weapon,int token,float threshold,int allowedMask)
         {
             RuneMatch result;
-            try{result=await RuneInferenceRuntime.Get().RecognizeAsync(points,allowedMask,threshold,RuneRecognitionDefaults.Margin);}
+            try
+            {
+                if(useOpenSetProfile&&EnsureOpenSetProfileLoaded())
+                {
+                    RuneV2RecognitionOptions baseOpts=loadedOpenSetProfile.RecommendedOptions;
+                    RuneOpenSetOptions openSet=baseOpts.OpenSet;
+                    openSet.CosineThreshold=threshold;
+                    openSet.CosineMargin=RuneRecognitionDefaults.Margin;
+                    var options=new RuneV2RecognitionOptions(baseOpts.EnableGeometricPrefilter,baseOpts.MaxGeometricDistance,openSet);
+                    result=await RuneInferenceRuntime.Get().RecognizeAsyncWithPrefilter(points,allowedMask,options,loadedOpenSetProfile.Profile);
+                }
+                else
+                {
+                    result=await RuneInferenceRuntime.Get().RecognizeAsync(points,allowedMask,threshold,RuneRecognitionDefaults.Margin);
+                }
+            }
             catch(Exception ex){Debug.LogWarning("Rune recognition unavailable: "+ex.Message);result=new RuneMatch(RuneRecognitionStatus.Unavailable);}
             if(this==null)return;
             processing=false;
             if(token!=requestToken||!CanContinueStroke(revision,weapon))
             {pad.ClearInk();ShowStatus("Đã hủy cổ ngữ",DarkFantasyTheme.Muted,.7f);return;}
             LastMatch=result;
+            LastFeedback=RuneFeedbackFormatter.FormatMatch(result);
             if(result.Accepted)
             {
                 LastCastSucceeded=Combat.TryCastRune(result.Glyph,out string feedback);
@@ -274,19 +343,14 @@ namespace LightSouls.Combat.UI
                 lastRefresh=0;Refresh(false);
                 return;
             }
-            string reason=result.Status switch
-            {
-                RuneRecognitionStatus.TooShort=>"Nét vẽ quá ngắn",
-                RuneRecognitionStatus.BelowThreshold=>"Không khớp · "+Mathf.RoundToInt(result.Score*100)+"%",
-                RuneRecognitionStatus.Ambiguous=>"Cổ ngữ chưa rõ · hãy vẽ lại",
-                RuneRecognitionStatus.Unsupported=>"Vũ khí này không có ấn "+RuneGlyphs.Name(result.Glyph),
-                RuneRecognitionStatus.Busy=>"Đang đọc ấn…",
-                _=>"Không thể đọc cổ ngữ"
-            };
-            pad.Tint(Reject);ShowStatus(reason,Reject,1.55f);
+            pad.Tint(Reject);ShowStatus(FormatFeedbackText(LastFeedback),Reject,1.65f);
         }
 
-        private void OnDestroy(){requestToken++;}
+        private void OnDestroy()
+        {
+            requestToken++;
+            if(ActiveInstance==this)ActiveInstance=null;
+        }
     }
 
     /// <summary>Capture one pointer by ID; another touch remains free for joystick/dash.</summary>
@@ -325,8 +389,9 @@ namespace LightSouls.Combat.UI
             if(points.Count>0&&(p-points[^1]).sqrMagnitude<.000008f)return;
             if(points.Count>=RuneRasterizer.MaxPoints){Cancel();return;}
             points.Add(p);ink.SetPoints(points);
+            if(owner!=null&&points.Count>=6)owner.UpdateLiveStrokeHint(points);
         }
-        internal void Cancel(){IsDrawing=false;points.Clear();ClearInk();}
+        internal void Cancel(){IsDrawing=false;points.Clear();ClearInk();if(owner!=null)owner.ResetLiveStrokeHint();}
         internal void SetInk(IReadOnlyList<Vector2> path,Color tint){ink.color=tint;ink.SetPoints(path);}
         internal void Tint(Color tint){ink.color=tint;}
         internal void ClearInk(){if(ink!=null)ink.SetPoints(null);}

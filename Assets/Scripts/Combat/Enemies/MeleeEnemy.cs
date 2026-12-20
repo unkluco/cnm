@@ -1,5 +1,6 @@
 using System.Collections;
 using UnityEngine;
+using UnityEngine.AI;
 using LightSouls.Common;
 using LightSouls.Combat.Effects;
 
@@ -29,6 +30,12 @@ namespace LightSouls.Combat.Enemies
                 return;
             }
 
+            if (HasActiveDirector)
+            {
+                HandleDirectedBehavior(distanceToPlayer);
+                return;
+            }
+
             if (distanceToPlayer > attackRange)
             {
                 // Đuổi theo Người chơi
@@ -41,6 +48,64 @@ namespace LightSouls.Combat.Enemies
             else
             {
                 // Trong tầm đánh: dừng lại, xoay mặt và tấn công
+                if (_agent != null && _agent.isOnNavMesh)
+                {
+                    _agent.isStopped = true;
+                }
+
+                LookAtPlayer();
+
+                if (Time.time >= _lastAttackTime + attackCooldown)
+                {
+                    ExecuteAttack();
+                }
+            }
+        }
+
+        private void HandleDirectedBehavior(float distanceToPlayer)
+        {
+            if (!_directorAdapter.HasToken)
+            {
+                Vector3 dest = _directorAdapter.TryGetNavigationTarget(_agent, _playerTransform.position, out Vector3 slotDest)
+                    ? slotDest
+                    : _playerTransform.position;
+
+                Vector3 toSlot = dest - transform.position;
+                toSlot.y = 0f;
+                if (toSlot.sqrMagnitude <= 0.45f * 0.45f)
+                {
+                    if (_agent != null && _agent.isOnNavMesh)
+                    {
+                        _agent.isStopped = true;
+                    }
+                }
+                else
+                {
+                    MoveToDirectedDestination(dest);
+                }
+
+                LookAtPlayer();
+                return;
+            }
+
+            bool pathBlocked = _agent != null &&
+                               _agent.isOnNavMesh &&
+                               !_agent.pathPending &&
+                               _agent.pathStatus != NavMeshPathStatus.PathComplete;
+            if ((pathBlocked || _directorAdapter.Context.IsStalled) &&
+                _directorAdapter.TryGetNavigationTarget(_agent, _playerTransform.position, out Vector3 recoveryDest))
+            {
+                MoveToDirectedDestination(recoveryDest);
+                LookAtPlayer();
+                return;
+            }
+
+            if (distanceToPlayer > attackRange)
+            {
+                MoveToDirectedDestination(_playerTransform.position);
+            }
+            else
+            {
                 if (_agent != null && _agent.isOnNavMesh)
                 {
                     _agent.isStopped = true;
@@ -84,7 +149,7 @@ namespace LightSouls.Combat.Enemies
                 yield return null;
             }
             ClearWarning();
-            if (IsDead || IsStunned || IsCharmed || !isActiveAndEnabled) { ResetPose(); yield break; }
+            if (IsDead || IsStunned || IsCharmed || !isActiveAndEnabled) { ResetPose(); NotifyDirectorAttackCompleted(); yield break; }
 
             // Bổ mạnh cánh tay về phía trước (Strike)
             if (visualArm != null)
@@ -135,10 +200,11 @@ namespace LightSouls.Combat.Enemies
             _isAttacking = false;
             _isAttackingLimbAnim = false;
             attackRoutine=null;
+            NotifyDirectorAttackCompleted();
         }
 
         private void ResetPose(){if(visualArm!=null&&_isAttacking)visualArm.localRotation=armRest;_isAttacking=false;_isAttackingLimbAnim=false;attackRoutine=null;}
-        protected override void CancelPendingAttack(){if(attackRoutine!=null)StopCoroutine(attackRoutine);ClearWarning();ResetPose();}
+        protected override void CancelPendingAttack(){if(attackRoutine!=null)StopCoroutine(attackRoutine);ClearWarning();ResetPose();NotifyDirectorAttackCompleted();}
 
         private Vector3 AttackCenter() => attackPoint != null ? attackPoint.position :
             transform.position + transform.forward * (attackRange * .7f) + Vector3.up * .9f;

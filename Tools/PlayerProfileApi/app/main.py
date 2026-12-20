@@ -1,16 +1,28 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import json
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from app.adafruit import AdafruitError, AdafruitIOClient
 from app.config import Settings, get_settings
-from app.database import DuplicateUsernameError, PlayerDatabase, PlayerRecord, SaveVersionConflictError
+from app.database import (
+    DailyDigestConflictError,
+    DuplicateUsernameError,
+    PlayerDatabase,
+    PlayerRecord,
+    ProgressionVersionConflictError,
+    SaveVersionConflictError,
+)
 from app.logging_utils import configure_logging
 from app.rate_limit import LoginRateLimiter
+from app.replay import MAX_PAYLOAD_BYTES, _is_valid_utc_day, verify_daily_replay
 from app.schemas import (
+    DailyLeaderboardEntryResponse,
+    DailyLeaderboardResponse,
     ErrorDetail,
     ErrorResponse,
     HealthResponse,
@@ -18,14 +30,23 @@ from app.schemas import (
     LoginResponse,
     PlayerIdentity,
     PlayerProfileResponse,
+    PlayerProgressionResponse,
     PlayerSaveResponse,
     PlayerStats,
     RegisterRequest,
     RegisterResponse,
+    RuneMasteryEntry,
     SCHEMA_VERSION,
     SaveSlotRecord,
+    SubmitDailyReplayResponse,
+    TelemetryBatchRequest,
+    TelemetryBatchResponse,
+    TelemetrySummaryResponse,
+    UpdatePlayerProgressionRequest,
     UpdatePlayerSaveRequest,
     UpdateStatsRequest,
+    VerifyDailyReplayRequest,
+    VerifyDailyReplayResponse,
 )
 from app.security import (
     TokenVerificationError,
@@ -38,6 +59,63 @@ from app.security import (
 
 
 APP_VERSION = "1.0.0"
+
+_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/", "/v1/me/", "/v1/telemetry/")
+_MAX_TELEMETRY_BYTES = 32768
+_FORBIDDEN_TELEMETRY_KEYS = frozenset({
+    "points", "strokes", "rawstroke", "rawstrokes",
+    "email", "password", "passwd", "token", "accesstoken", "jwt", "secret",
+})
+
+
+def _contains_forbidden_telemetry_key(obj) -> Optional[str]:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.strip().lower() in _FORBIDDEN_TELEMETRY_KEYS:
+                return k
+            found = _contains_forbidden_telemetry_key(v)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _contains_forbidden_telemetry_key(item)
+            if found is not None:
+                return found
+    return None
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware adding defensive HTTP response headers without body buffering."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        no_cache = path.startswith(_NO_CACHE_PREFIXES)
+
+        async def send_with_headers(message) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or [])
+                existing = {name.lower() for name, _ in raw_headers}
+                defaults = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                ]
+                if no_cache:
+                    defaults.append((b"cache-control", b"no-store"))
+                for key, value in defaults:
+                    if key not in existing:
+                        raw_headers.append((key, value))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 class AppStateContainer:
@@ -122,6 +200,7 @@ def create_app(
         version=APP_VERSION,
         lifespan=lifespan,
     )
+    app.add_middleware(SecurityHeadersMiddleware)
     app.state.container = state
 
     @app.exception_handler(HTTPException)
@@ -444,6 +523,310 @@ def create_app(
             saveVersion=saved.save_version,
             updatedAt=saved.updated_at,
         )
+
+    async def _parse_and_verify_daily_replay(request: Request):
+        raw_body = await request.body()
+        if len(raw_body) > MAX_PAYLOAD_BYTES:
+            _raise_api_error(
+                status_code=413,
+                code="REPLAY_PAYLOAD_TOO_LARGE",
+                message=f"Replay payload exceeds {MAX_PAYLOAD_BYTES} bytes.",
+                retryable=False,
+            )
+
+        try:
+            raw_payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="INVALID_REPLAY_JSON",
+                message="Replay body must be valid UTF-8 JSON.",
+                retryable=False,
+            )
+
+        if not isinstance(raw_payload, dict):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="INVALID_REPLAY_JSON",
+                message="Replay JSON must be an object.",
+                retryable=False,
+            )
+
+        try:
+            validated = VerifyDailyReplayRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_REPLAY_SCHEMA",
+                message=f"Invalid replay payload schema: {exc.error_count()} validation error(s).",
+                retryable=False,
+            )
+
+        result = verify_daily_replay(validated.model_dump(), raw_byte_length=len(raw_body))
+        return validated, result
+
+    @app.post("/v1/daily/verify", response_model=VerifyDailyReplayResponse, tags=["Daily"])
+    async def verify_daily_run(
+        request: Request,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> VerifyDailyReplayResponse:
+        _, result = await _parse_and_verify_daily_replay(request)
+        container.logger.info(
+            "Verified daily replay for playerId=%s utcDay=%s accepted=%s reason=%s",
+            player.player_id,
+            result.utc_day,
+            result.accepted,
+            result.reason,
+        )
+        return VerifyDailyReplayResponse(
+            accepted=result.accepted,
+            utcDay=result.utc_day,
+            seed=result.seed,
+            reason=result.reason,
+            eventsCount=result.events_count,
+            checkpointsCount=result.checkpoints_count,
+            finalDigest=result.final_digest,
+        )
+
+    @app.post("/v1/daily/submit", response_model=SubmitDailyReplayResponse, tags=["Daily"])
+    async def submit_daily_run(
+        request: Request,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> SubmitDailyReplayResponse:
+        validated, result = await _parse_and_verify_daily_replay(request)
+        if not result.accepted:
+            container.logger.info(
+                "Rejected daily submit for playerId=%s utcDay=%s reason=%s",
+                player.player_id,
+                result.utc_day,
+                result.reason,
+            )
+            return SubmitDailyReplayResponse(
+                accepted=False,
+                utcDay=result.utc_day,
+                seed=result.seed,
+                reason=result.reason,
+                eventsCount=result.events_count,
+                checkpointsCount=result.checkpoints_count,
+                finalDigest=result.final_digest,
+            )
+
+        score = validated.checkpoints[-1].score if validated.checkpoints else 0
+        last_event_tick = validated.events[-1].tick if validated.events else 0
+        last_checkpoint_tick = validated.checkpoints[-1].tick if validated.checkpoints else 0
+        ticks = max(last_event_tick, last_checkpoint_tick)
+
+        try:
+            saved = container.db.submit_daily_run(
+                utc_day=result.utc_day,
+                player_id=player.player_id,
+                display_name=player.display_name,
+                score=score,
+                ticks=ticks,
+                final_digest=result.final_digest,
+            )
+        except DailyDigestConflictError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_409_CONFLICT,
+                code="DAILY_DIGEST_CONFLICT",
+                message=str(exc),
+                retryable=False,
+            )
+
+        container.logger.info(
+            "Submitted daily replay for playerId=%s utcDay=%s score=%s ticks=%s best=%s rank=%s pb=%s dup=%s",
+            player.player_id,
+            saved.utc_day,
+            saved.score,
+            saved.ticks,
+            saved.best_score,
+            saved.rank,
+            saved.is_personal_best,
+            saved.duplicate,
+        )
+        return SubmitDailyReplayResponse(
+            accepted=True,
+            utcDay=result.utc_day,
+            seed=result.seed,
+            reason=result.reason,
+            eventsCount=result.events_count,
+            checkpointsCount=result.checkpoints_count,
+            finalDigest=result.final_digest,
+            score=saved.score,
+            ticks=saved.ticks,
+            bestScore=saved.best_score,
+            bestTicks=saved.best_ticks,
+            rank=saved.rank,
+            isPersonalBest=saved.is_personal_best,
+            duplicate=saved.duplicate,
+            submittedAt=saved.submitted_at,
+        )
+
+    @app.get("/v1/daily/leaderboard", response_model=DailyLeaderboardResponse, tags=["Daily"])
+    async def get_daily_leaderboard(
+        utcDay: Optional[str] = Query(default=None),
+        limit: int = Query(default=20, ge=1, le=100),
+        container: AppStateContainer = Depends(get_container),
+    ) -> DailyLeaderboardResponse:
+        target_day = utcDay if utcDay is not None else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        if not _is_valid_utc_day(target_day):
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_UTC_DAY",
+                message="utcDay must be a valid YYYY-MM-DD calendar date.",
+                retryable=False,
+            )
+
+        entries = container.db.get_daily_leaderboard(target_day, limit=limit)
+        return DailyLeaderboardResponse(
+            utcDay=target_day,
+            entries=[
+                DailyLeaderboardEntryResponse(
+                    rank=entry.rank,
+                    playerId=entry.player_id,
+                    displayName=entry.display_name,
+                    bestScore=entry.best_score,
+                    bestTicks=entry.best_ticks,
+                    finalDigest=entry.final_digest,
+                    submittedAt=entry.submitted_at,
+                )
+                for entry in entries
+            ],
+            totalEntries=len(entries),
+        )
+
+    @app.get("/v1/me/progression", response_model=PlayerProgressionResponse, tags=["Progression"])
+    async def get_my_progression(
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerProgressionResponse:
+        prog = container.db.get_player_progression(player.player_id)
+        if prog is None:
+            return PlayerProgressionResponse(
+                schemaVersion=SCHEMA_VERSION,
+                playerId=player.player_id,
+                hasProgression=False,
+                progressionVersion=0,
+            )
+
+        return PlayerProgressionResponse(
+            schemaVersion=SCHEMA_VERSION,
+            playerId=player.player_id,
+            roomsCleared=prog.rooms_cleared,
+            bossesDefeated=prog.bosses_defeated,
+            dailyRunsCompleted=prog.daily_runs_completed,
+            runeMastery=[RuneMasteryEntry(**item) for item in prog.rune_mastery],
+            unlockedAchievementIds=prog.unlocked_achievement_ids,
+            hasProgression=True,
+            progressionVersion=prog.progression_version,
+            updatedAt=prog.updated_at,
+        )
+
+    @app.put("/v1/me/progression", response_model=PlayerProgressionResponse, tags=["Progression"])
+    async def update_my_progression(
+        request_body: UpdatePlayerProgressionRequest,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> PlayerProgressionResponse:
+        mastery_dicts = [entry.model_dump() for entry in request_body.runeMastery]
+        try:
+            saved = container.db.upsert_player_progression(
+                player_id=player.player_id,
+                rooms_cleared=request_body.roomsCleared,
+                bosses_defeated=request_body.bossesDefeated,
+                daily_runs_completed=request_body.dailyRunsCompleted,
+                rune_mastery=mastery_dicts,
+                unlocked_achievement_ids=request_body.unlockedAchievementIds,
+                expected_version=request_body.progressionVersion,
+            )
+        except ProgressionVersionConflictError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_409_CONFLICT,
+                code="PROGRESSION_VERSION_CONFLICT",
+                message=f"Server has newer progression (v{exc.current_version}). Refresh /v1/me/progression first.",
+                retryable=False,
+            )
+
+        container.logger.info(
+            "Updated progression for playerId=%s (rooms=%s, bosses=%s, dailies=%s, v=%s)",
+            player.player_id,
+            saved.rooms_cleared,
+            saved.bosses_defeated,
+            saved.daily_runs_completed,
+            saved.progression_version,
+        )
+        return PlayerProgressionResponse(
+            schemaVersion=SCHEMA_VERSION,
+            playerId=player.player_id,
+            roomsCleared=saved.rooms_cleared,
+            bossesDefeated=saved.bosses_defeated,
+            dailyRunsCompleted=saved.daily_runs_completed,
+            runeMastery=[RuneMasteryEntry(**item) for item in saved.rune_mastery],
+            unlockedAchievementIds=saved.unlocked_achievement_ids,
+            hasProgression=True,
+            progressionVersion=saved.progression_version,
+            updatedAt=saved.updated_at,
+        )
+
+    @app.post("/v1/telemetry/events", response_model=TelemetryBatchResponse, tags=["Telemetry"])
+    async def ingest_telemetry_events(
+        request: Request,
+        container: AppStateContainer = Depends(get_container),
+    ) -> TelemetryBatchResponse:
+        raw_body = await request.body()
+        if len(raw_body) > _MAX_TELEMETRY_BYTES:
+            _raise_api_error(
+                status_code=413,
+                code="TELEMETRY_PAYLOAD_TOO_LARGE",
+                message=f"Telemetry payload exceeds {_MAX_TELEMETRY_BYTES} bytes.",
+                retryable=False,
+            )
+
+        try:
+            raw_payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="INVALID_TELEMETRY_JSON",
+                message="Telemetry body must be valid UTF-8 JSON.",
+                retryable=False,
+            )
+
+        forbidden = _contains_forbidden_telemetry_key(raw_payload)
+        if forbidden is not None:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="TELEMETRY_PII_REJECTED",
+                message=f"Forbidden field rejected for privacy: {forbidden}.",
+                retryable=False,
+            )
+
+        try:
+            validated = TelemetryBatchRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_TELEMETRY_SCHEMA",
+                message=f"Invalid telemetry payload: {exc.error_count()} validation error(s).",
+                retryable=False,
+            )
+
+        accepted, received_at = container.db.insert_telemetry_batch(
+            session_id=validated.sessionId,
+            client_version=validated.clientVersion,
+            events=[ev.model_dump() for ev in validated.events],
+        )
+        return TelemetryBatchResponse(accepted=accepted, receivedAt=received_at)
+
+    @app.get("/v1/telemetry/summary", response_model=TelemetrySummaryResponse, tags=["Telemetry"])
+    async def telemetry_summary(
+        days: int = Query(default=7, ge=1, le=90),
+        container: AppStateContainer = Depends(get_container),
+    ) -> TelemetrySummaryResponse:
+        summary = container.db.get_telemetry_summary(days=days)
+        return TelemetrySummaryResponse(**summary)
 
     return app
 

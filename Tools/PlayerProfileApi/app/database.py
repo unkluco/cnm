@@ -1,9 +1,14 @@
+from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import random
 import sqlite3
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional, TypeVar
+
+T = TypeVar("T")
 
 
 class DuplicateUsernameError(Exception):
@@ -16,6 +21,59 @@ class SaveVersionConflictError(Exception):
     def __init__(self, current_version: int) -> None:
         super().__init__(f"Save version conflict (server at v{current_version}).")
         self.current_version = current_version
+
+
+class DailyDigestConflictError(Exception):
+    """Raised when a replay finalDigest is reused with different player or run data."""
+
+
+class ProgressionVersionConflictError(Exception):
+    """Raised when an incoming progression update is older than the server version."""
+
+    def __init__(self, current_version: int) -> None:
+        super().__init__(f"Progression version conflict (server at v{current_version}).")
+        self.current_version = current_version
+
+
+@dataclass(frozen=True)
+class PlayerProgressionRecord:
+    """Monotonic meta-progression (rune mastery & achievements) stored in SQLite."""
+
+    player_id: str
+    rooms_cleared: int
+    bosses_defeated: int
+    daily_runs_completed: int
+    rune_mastery: list[dict[str, Any]]
+    unlocked_achievement_ids: list[str]
+    updated_at: str
+    progression_version: int = 0
+
+
+@dataclass(frozen=True)
+class DailySubmitResult:
+    utc_day: str
+    player_id: str
+    display_name: str
+    score: int
+    ticks: int
+    best_score: int
+    best_ticks: int
+    rank: int
+    is_personal_best: bool
+    duplicate: bool
+    final_digest: str
+    submitted_at: str
+
+
+@dataclass(frozen=True)
+class DailyLeaderboardEntry:
+    rank: int
+    player_id: str
+    display_name: str
+    best_score: int
+    best_ticks: int
+    final_digest: str
+    submitted_at: str
 
 
 @dataclass(frozen=True)
@@ -48,11 +106,45 @@ class PlayerDatabase:
         self._db_path = db_path
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, timeout=10.0)
+        conn = sqlite3.connect(self._db_path, timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
+
+    def _run_write_tx(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        """Run fn(conn) inside BEGIN IMMEDIATE with exponential backoff + jitter on lock contention."""
+        max_attempts = 6
+        for attempt in range(max_attempts):
+            with closing(self._connect()) as conn:
+                started = False
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    started = True
+                    result = fn(conn)
+                    conn.execute("COMMIT;")
+                    return result
+                except sqlite3.OperationalError as exc:
+                    if started:
+                        try:
+                            conn.execute("ROLLBACK;")
+                        except sqlite3.Error:
+                            pass
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt < max_attempts - 1:
+                        delay = (0.015 * (2 ** attempt)) + random.uniform(0.0, 0.025)
+                        time.sleep(delay)
+                        continue
+                    raise
+                except Exception:
+                    if started:
+                        try:
+                            conn.execute("ROLLBACK;")
+                        except sqlite3.Error:
+                            pass
+                    raise
+        raise RuntimeError("Exceeded write transaction retry attempts.")
 
     def init_db(self) -> None:
         """Khởi tạo thư mục chứa DB (nếu cần) và tạo bảng players."""
@@ -88,6 +180,77 @@ class PlayerDatabase:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(player_saves);").fetchall()}
             if "save_version" not in cols:
                 conn.execute("ALTER TABLE player_saves ADD COLUMN save_version INTEGER NOT NULL DEFAULT 0;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_runs (
+                    utc_day TEXT NOT NULL,
+                    player_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    best_score INTEGER NOT NULL,
+                    best_ticks INTEGER NOT NULL,
+                    final_digest TEXT NOT NULL,
+                    submitted_at TEXT NOT NULL,
+                    PRIMARY KEY (utc_day, player_id),
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_daily_runs_leaderboard
+                ON daily_runs (utc_day, best_score DESC, best_ticks ASC, submitted_at ASC);
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_run_receipts (
+                    final_digest TEXT PRIMARY KEY,
+                    utc_day TEXT NOT NULL,
+                    player_id TEXT NOT NULL,
+                    score INTEGER NOT NULL,
+                    ticks INTEGER NOT NULL,
+                    is_personal_best INTEGER NOT NULL,
+                    submitted_at TEXT NOT NULL,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS player_progression (
+                    player_id TEXT PRIMARY KEY,
+                    rooms_cleared INTEGER NOT NULL DEFAULT 0,
+                    bosses_defeated INTEGER NOT NULL DEFAULT 0,
+                    daily_runs_completed INTEGER NOT NULL DEFAULT 0,
+                    rune_mastery_json TEXT NOT NULL DEFAULT '[]',
+                    achievements_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at TEXT NOT NULL,
+                    progression_version INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    client_version TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT '',
+                    metric_ms REAL NOT NULL DEFAULT 0.0,
+                    detail TEXT NOT NULL DEFAULT '',
+                    occurred_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_telemetry_received_at
+                ON telemetry_events (received_at, event_type);
+                """
+            )
             conn.commit()
 
     def create_player(
@@ -122,7 +285,28 @@ class PlayerDatabase:
                         created_at,
                     ),
                 )
-                conn.commit()
+                conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    client_version TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT '',
+                    metric_ms REAL NOT NULL DEFAULT 0.0,
+                    detail TEXT NOT NULL DEFAULT '',
+                    occurred_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_telemetry_received_at
+                ON telemetry_events (received_at, event_type);
+                """
+            )
+            conn.commit()
         except sqlite3.IntegrityError as exc:
             raise DuplicateUsernameError("Username already exists.") from exc
 
@@ -204,8 +388,7 @@ class PlayerDatabase:
         updated_at = datetime.now(timezone.utc).isoformat()
         serialized_slots = json.dumps(inventory_slots, separators=(",", ":"), ensure_ascii=False)
 
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE;")
+        def _write(conn: sqlite3.Connection) -> int:
             existing = conn.execute(
                 "SELECT save_version FROM player_saves WHERE player_id = ?;",
                 (player_id,),
@@ -213,7 +396,6 @@ class PlayerDatabase:
             current_version = max(0, int(existing["save_version"])) if existing is not None else 0
 
             if expected_version is not None and current_version > expected_version:
-                conn.rollback()
                 raise SaveVersionConflictError(current_version)
 
             next_version = max(current_version, expected_version or 0) + 1
@@ -229,7 +411,9 @@ class PlayerDatabase:
                 """,
                 (player_id, safe_coins, serialized_slots, updated_at, next_version),
             )
-            conn.commit()
+            return next_version
+
+        next_version = self._run_write_tx(_write)
 
         return PlayerSaveRecord(
             player_id=player_id,
@@ -238,6 +422,431 @@ class PlayerDatabase:
             updated_at=updated_at,
             save_version=next_version,
         )
+
+    def submit_daily_run(
+        self,
+        utc_day: str,
+        player_id: str,
+        display_name: str,
+        score: int,
+        ticks: int,
+        final_digest: str,
+    ) -> DailySubmitResult:
+        """Idempotently record a verified daily run and atomically update the player's best score."""
+        safe_score = max(0, int(score))
+        safe_ticks = max(0, int(ticks))
+        submitted_at = datetime.now(timezone.utc).isoformat()
+
+        def _write(conn: sqlite3.Connection) -> DailySubmitResult:
+            receipt = conn.execute(
+                """
+                SELECT utc_day, player_id, score, ticks, submitted_at
+                FROM daily_run_receipts
+                WHERE final_digest = ?;
+                """,
+                (final_digest,),
+            ).fetchone()
+
+            if receipt is not None:
+                matches = (
+                    receipt["player_id"] == player_id
+                    and receipt["utc_day"] == utc_day
+                    and int(receipt["score"]) == safe_score
+                    and int(receipt["ticks"]) == safe_ticks
+                )
+                if not matches:
+                    raise DailyDigestConflictError("finalDigest already submitted with different run data.")
+
+                current = conn.execute(
+                    """
+                    SELECT display_name, best_score, best_ticks, submitted_at
+                    FROM daily_runs
+                    WHERE utc_day = ? AND player_id = ?;
+                    """,
+                    (utc_day, player_id),
+                ).fetchone()
+
+                if current is not None:
+                    best_score = int(current["best_score"])
+                    best_ticks = int(current["best_ticks"])
+                    rank = self._compute_daily_rank(
+                        conn, utc_day, best_score, best_ticks, current["submitted_at"]
+                    )
+                    resolved_name = current["display_name"]
+                else:
+                    best_score = safe_score
+                    best_ticks = safe_ticks
+                    rank = 0
+                    resolved_name = display_name
+
+                return DailySubmitResult(
+                    utc_day=utc_day,
+                    player_id=player_id,
+                    display_name=resolved_name,
+                    score=safe_score,
+                    ticks=safe_ticks,
+                    best_score=best_score,
+                    best_ticks=best_ticks,
+                    rank=rank,
+                    is_personal_best=False,
+                    duplicate=True,
+                    final_digest=final_digest,
+                    submitted_at=receipt["submitted_at"],
+                )
+
+            conn.execute(
+                """
+                INSERT INTO daily_run_receipts (
+                    final_digest, utc_day, player_id, score, ticks, is_personal_best, submitted_at
+                )
+                VALUES (?, ?, ?, ?, ?, 0, ?);
+                """,
+                (final_digest, utc_day, player_id, safe_score, safe_ticks, submitted_at),
+            )
+            conn.execute(
+                """
+                INSERT INTO daily_runs (
+                    utc_day, player_id, display_name, best_score, best_ticks, final_digest, submitted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(utc_day, player_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    best_score = excluded.best_score,
+                    best_ticks = excluded.best_ticks,
+                    final_digest = excluded.final_digest,
+                    submitted_at = excluded.submitted_at
+                WHERE excluded.best_score > daily_runs.best_score
+                    OR (excluded.best_score = daily_runs.best_score AND excluded.best_ticks < daily_runs.best_ticks);
+                """,
+                (utc_day, player_id, display_name, safe_score, safe_ticks, final_digest, submitted_at),
+            )
+
+            row = conn.execute(
+                """
+                SELECT display_name, best_score, best_ticks, final_digest, submitted_at
+                FROM daily_runs
+                WHERE utc_day = ? AND player_id = ?;
+                """,
+                (utc_day, player_id),
+            ).fetchone()
+            is_personal_best = row["final_digest"] == final_digest
+            if is_personal_best:
+                conn.execute(
+                    "UPDATE daily_run_receipts SET is_personal_best = 1 WHERE final_digest = ?;",
+                    (final_digest,),
+                )
+
+            best_score = int(row["best_score"])
+            best_ticks = int(row["best_ticks"])
+            rank = self._compute_daily_rank(conn, utc_day, best_score, best_ticks, row["submitted_at"])
+
+            return DailySubmitResult(
+                utc_day=utc_day,
+                player_id=player_id,
+                display_name=row["display_name"],
+                score=safe_score,
+                ticks=safe_ticks,
+                best_score=best_score,
+                best_ticks=best_ticks,
+                rank=rank,
+                is_personal_best=is_personal_best,
+                duplicate=False,
+                final_digest=final_digest,
+                submitted_at=submitted_at,
+            )
+
+        return self._run_write_tx(_write)
+
+    def get_daily_leaderboard(self, utc_day: str, limit: int = 20) -> list[DailyLeaderboardEntry]:
+        """Return daily leaderboard entries ordered by score DESC, ticks ASC, submitted_at ASC."""
+        safe_limit = max(1, min(100, int(limit)))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT player_id, display_name, best_score, best_ticks, final_digest, submitted_at
+                FROM daily_runs
+                WHERE utc_day = ?
+                ORDER BY best_score DESC, best_ticks ASC, submitted_at ASC
+                LIMIT ?;
+                """,
+                (utc_day, safe_limit),
+            ).fetchall()
+
+        return [
+            DailyLeaderboardEntry(
+                rank=idx + 1,
+                player_id=row["player_id"],
+                display_name=row["display_name"],
+                best_score=int(row["best_score"]),
+                best_ticks=int(row["best_ticks"]),
+                final_digest=row["final_digest"],
+                submitted_at=row["submitted_at"],
+            )
+            for idx, row in enumerate(rows)
+        ]
+
+    def get_player_progression(self, player_id: str) -> Optional[PlayerProgressionRecord]:
+        """Return latest meta-progression record for a player, or None if not yet created."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT player_id, rooms_cleared, bosses_defeated, daily_runs_completed,
+                       rune_mastery_json, achievements_json, updated_at, progression_version
+                FROM player_progression
+                WHERE player_id = ?;
+                """,
+                (player_id,),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        try:
+            mastery = json.loads(row["rune_mastery_json"])
+            if not isinstance(mastery, list):
+                mastery = []
+        except json.JSONDecodeError:
+            mastery = []
+
+        try:
+            achievements = json.loads(row["achievements_json"])
+            if not isinstance(achievements, list):
+                achievements = []
+        except json.JSONDecodeError:
+            achievements = []
+
+        return PlayerProgressionRecord(
+            player_id=row["player_id"],
+            rooms_cleared=max(0, int(row["rooms_cleared"])),
+            bosses_defeated=max(0, int(row["bosses_defeated"])),
+            daily_runs_completed=max(0, int(row["daily_runs_completed"])),
+            rune_mastery=mastery,
+            unlocked_achievement_ids=[str(x) for x in achievements if x],
+            updated_at=row["updated_at"],
+            progression_version=max(0, int(row["progression_version"])),
+        )
+
+    def upsert_player_progression(
+        self,
+        player_id: str,
+        rooms_cleared: int,
+        bosses_defeated: int,
+        daily_runs_completed: int,
+        rune_mastery: list[dict[str, Any]],
+        unlocked_achievement_ids: list[str],
+        expected_version: Optional[int] = None,
+    ) -> PlayerProgressionRecord:
+        """Persist meta-progression with OCC version check and monotonic server-side max-merge."""
+        safe_rooms = max(0, int(rooms_cleared))
+        safe_bosses = max(0, int(bosses_defeated))
+        safe_dailies = max(0, int(daily_runs_completed))
+        updated_at = datetime.now(timezone.utc).isoformat()
+
+        def _write(conn: sqlite3.Connection) -> PlayerProgressionRecord:
+            existing = conn.execute(
+                """
+                SELECT rooms_cleared, bosses_defeated, daily_runs_completed,
+                       rune_mastery_json, achievements_json, progression_version
+                FROM player_progression
+                WHERE player_id = ?;
+                """,
+                (player_id,),
+            ).fetchone()
+
+            current_version = max(0, int(existing["progression_version"])) if existing is not None else 0
+            if expected_version is not None and current_version > expected_version:
+                raise ProgressionVersionConflictError(current_version)
+
+            merged_rooms = safe_rooms
+            merged_bosses = safe_bosses
+            merged_dailies = safe_dailies
+            mastery_map: dict[str, int] = {}
+            achievement_set: dict[str, None] = {}
+
+            if existing is not None:
+                merged_rooms = max(merged_rooms, max(0, int(existing["rooms_cleared"])))
+                merged_bosses = max(merged_bosses, max(0, int(existing["bosses_defeated"])))
+                merged_dailies = max(merged_dailies, max(0, int(existing["daily_runs_completed"])))
+                try:
+                    prev_mastery = json.loads(existing["rune_mastery_json"])
+                    if isinstance(prev_mastery, list):
+                        for entry in prev_mastery:
+                            if isinstance(entry, dict) and entry.get("glyphId"):
+                                gid = str(entry["glyphId"]).strip().lower()
+                                mastery_map[gid] = max(mastery_map.get(gid, 0), max(0, int(entry.get("castCount", 0))))
+                except json.JSONDecodeError:
+                    pass
+                try:
+                    prev_ach = json.loads(existing["achievements_json"])
+                    if isinstance(prev_ach, list):
+                        for aid in prev_ach:
+                            if aid:
+                                achievement_set[str(aid).strip()] = None
+                except json.JSONDecodeError:
+                    pass
+
+            for entry in rune_mastery:
+                gid = str(entry.get("glyphId", "")).strip().lower()
+                if gid:
+                    mastery_map[gid] = max(mastery_map.get(gid, 0), max(0, int(entry.get("castCount", 0))))
+
+            for aid in unlocked_achievement_ids:
+                cleaned = str(aid).strip()
+                if cleaned:
+                    achievement_set[cleaned] = None
+
+            merged_mastery = [
+                {"glyphId": gid, "castCount": count}
+                for gid, count in sorted(mastery_map.items())
+            ]
+            merged_achievements = list(achievement_set.keys())
+            next_version = max(current_version, expected_version or 0) + 1
+
+            conn.execute(
+                """
+                INSERT INTO player_progression (
+                    player_id, rooms_cleared, bosses_defeated, daily_runs_completed,
+                    rune_mastery_json, achievements_json, updated_at, progression_version
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(player_id) DO UPDATE SET
+                    rooms_cleared = excluded.rooms_cleared,
+                    bosses_defeated = excluded.bosses_defeated,
+                    daily_runs_completed = excluded.daily_runs_completed,
+                    rune_mastery_json = excluded.rune_mastery_json,
+                    achievements_json = excluded.achievements_json,
+                    updated_at = excluded.updated_at,
+                    progression_version = excluded.progression_version;
+                """,
+                (
+                    player_id,
+                    merged_rooms,
+                    merged_bosses,
+                    merged_dailies,
+                    json.dumps(merged_mastery, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(merged_achievements, separators=(",", ":"), ensure_ascii=False),
+                    updated_at,
+                    next_version,
+                ),
+            )
+            return PlayerProgressionRecord(
+                player_id=player_id,
+                rooms_cleared=merged_rooms,
+                bosses_defeated=merged_bosses,
+                daily_runs_completed=merged_dailies,
+                rune_mastery=merged_mastery,
+                unlocked_achievement_ids=merged_achievements,
+                updated_at=updated_at,
+                progression_version=next_version,
+            )
+
+        return self._run_write_tx(_write)
+
+    def insert_telemetry_batch(
+        self,
+        session_id: str,
+        client_version: str,
+        events: list[dict[str, Any]],
+    ) -> tuple[int, str]:
+        """Batch-insert privacy-filtered telemetry events inside a WAL write transaction."""
+        received_at = datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                session_id,
+                client_version,
+                str(ev["eventType"]),
+                str(ev.get("status", ""))[:48],
+                max(0.0, float(ev.get("metricMs", 0.0))),
+                str(ev.get("detail", ""))[:256],
+                str(ev.get("occurredAtUtc") or received_at)[:64],
+                received_at,
+            )
+            for ev in events
+        ]
+
+        def _write(conn: sqlite3.Connection) -> int:
+            conn.executemany(
+                """
+                INSERT INTO telemetry_events (
+                    session_id, client_version, event_type, status, metric_ms, detail, occurred_at, received_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                rows,
+            )
+            return len(rows)
+
+        count = self._run_write_tx(_write)
+        return count, received_at
+
+    def get_telemetry_summary(self, days: int = 7) -> dict[str, Any]:
+        """Return aggregated privacy-preserving telemetry counts for the trailing window."""
+        safe_days = max(1, min(90, int(days)))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).isoformat()
+        with closing(self._connect()) as conn:
+            totals_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_events,
+                    COUNT(DISTINCT session_id) AS unique_sessions,
+                    SUM(CASE WHEN event_type = 'room_cleared' THEN 1 ELSE 0 END) AS rooms_cleared,
+                    SUM(CASE WHEN event_type = 'player_died' THEN 1 ELSE 0 END) AS player_deaths,
+                    SUM(CASE WHEN event_type = 'boss_defeated' THEN 1 ELSE 0 END) AS bosses_defeated,
+                    SUM(CASE WHEN event_type = 'daily_completed' THEN 1 ELSE 0 END) AS daily_completed,
+                    SUM(CASE WHEN event_type = 'crash_breadcrumb' THEN 1 ELSE 0 END) AS crash_breadcrumbs
+                FROM telemetry_events
+                WHERE received_at >= ?;
+                """,
+                (cutoff,),
+            ).fetchone()
+            rune_rows = conn.execute(
+                """
+                SELECT status, COUNT(*) AS cnt
+                FROM telemetry_events
+                WHERE received_at >= ? AND event_type = 'rune_cast'
+                GROUP BY status;
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        rune_by_status = {
+            (row["status"] or "unknown"): int(row["cnt"])
+            for row in rune_rows
+        }
+        return {
+            "days": safe_days,
+            "totalEvents": int(totals_row["total_events"] or 0),
+            "uniqueSessions": int(totals_row["unique_sessions"] or 0),
+            "runeCastByStatus": rune_by_status,
+            "roomsCleared": int(totals_row["rooms_cleared"] or 0),
+            "playerDeaths": int(totals_row["player_deaths"] or 0),
+            "bossesDefeated": int(totals_row["bosses_defeated"] or 0),
+            "dailyCompleted": int(totals_row["daily_completed"] or 0),
+            "crashBreadcrumbs": int(totals_row["crash_breadcrumbs"] or 0),
+        }
+
+    @staticmethod
+    def _compute_daily_rank(
+        conn: sqlite3.Connection,
+        utc_day: str,
+        best_score: int,
+        best_ticks: int,
+        submitted_at: str,
+    ) -> int:
+        row = conn.execute(
+            """
+            SELECT 1 + COUNT(*) AS rank
+            FROM daily_runs
+            WHERE utc_day = ?
+              AND (
+                  best_score > ?
+                  OR (best_score = ? AND best_ticks < ?)
+                  OR (best_score = ? AND best_ticks = ? AND submitted_at < ?)
+              );
+            """,
+            (utc_day, best_score, best_score, best_ticks, best_score, best_ticks, submitted_at),
+        ).fetchone()
+        return int(row["rank"])
 
     @staticmethod
     def _row_to_record(row: Optional[sqlite3.Row]) -> Optional[PlayerRecord]:
