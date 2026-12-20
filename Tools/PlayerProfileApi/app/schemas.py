@@ -271,3 +271,60 @@ class PlayerProgressionResponse(BaseModel):
     hasProgression: bool = False
     progressionVersion: int = 0
     updatedAt: Optional[str] = None
+
+
+ALLOWED_TELEMETRY_EVENTS = frozenset({
+    "session_start",
+    "rune_cast",
+    "room_cleared",
+    "player_died",
+    "boss_defeated",
+    "daily_completed",
+    "crash_breadcrumb",
+})
+
+
+class TelemetryEventItem(BaseModel):
+    """Một sự kiện telemetry đã ẩn danh (không chứa PII hay tọa độ nét vẽ)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    eventType: str = Field(..., min_length=1, max_length=32)
+    status: str = Field(default="", max_length=48)
+    metricMs: float = Field(default=0.0, ge=0.0, le=600000.0)
+    detail: str = Field(default="", max_length=256)
+    occurredAtUtc: str = Field(default="", max_length=64)
+
+    @field_validator("eventType")
+    @classmethod
+    def validate_event_type(cls, value: str) -> str:
+        if value not in ALLOWED_TELEMETRY_EVENTS:
+            raise ValueError(f"Unsupported telemetry eventType: {value}")
+        return value
+
+
+class TelemetryBatchRequest(BaseModel):
+    """Batch sự kiện telemetry giới hạn <= 50 sự kiện."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sessionId: str = Field(..., min_length=1, max_length=64)
+    clientVersion: str = Field(default="1.0.0", max_length=32)
+    events: list[TelemetryEventItem] = Field(..., min_length=1, max_length=50)
+
+
+class TelemetryBatchResponse(BaseModel):
+    accepted: int
+    receivedAt: str
+
+
+class TelemetrySummaryResponse(BaseModel):
+    days: int
+    totalEvents: int
+    uniqueSessions: int
+    runeCastByStatus: dict[str, int]
+    roomsCleared: int
+    playerDeaths: int
+    bossesDefeated: int
+    dailyCompleted: int
+    crashBreadcrumbs: int

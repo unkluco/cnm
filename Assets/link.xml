@@ -20,6 +20,10 @@
     <type fullname="LightSouls.Account.RuneMasteryEntryDto" preserve="all"/>
     <type fullname="LightSouls.Account.UpdatePlayerProgressionRequestDto" preserve="all"/>
     <type fullname="LightSouls.Account.PlayerProgressionDto" preserve="all"/>
+    <type fullname="LightSouls.Account.TelemetryEventDto" preserve="all"/>
+    <type fullname="LightSouls.Account.TelemetryBatchRequestDto" preserve="all"/>
+    <type fullname="LightSouls.Account.TelemetryBatchResponseDto" preserve="all"/>
+    <type fullname="LightSouls.Account.Telemetry.TelemetryEventRecord" preserve="all"/>
     <type fullname="LightSouls.Account.DailyQueuedSubmission" preserve="all"/>
     <type fullname="LightSouls.Account.DailySubmissionQueueFile" preserve="all"/>
   </assembly>
@@ -42,4 +46,10 @@
 
   <!-- Sentis / Unity Inference Engine runtime operators and model deserialization. -->
   <assembly fullname="Unity.InferenceEngine" preserve="all"/>
+
+  <!-- Preserve lightweight JSON localization tables under IL2CPP stripping. -->
+  <assembly fullname="LightSouls.Common">
+    <type fullname="LightSouls.Common.Localization.LocalizationEntry" preserve="all"/>
+    <type fullname="LightSouls.Common.Localization.LocalizationTableFile" preserve="all"/>
+  </assembly>
 </linker>

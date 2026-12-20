@@ -17,5 +17,6 @@ namespace LightSouls.Account
         Task<ApiResult<DailyLeaderboardResponseDto>> GetDailyLeaderboardAsync(string utcDay = null, int limit = 20);
         Task<ApiResult<PlayerProgressionDto>> GetProgressionAsync(string accessToken);
         Task<ApiResult<PlayerProgressionDto>> UpdateProgressionAsync(string accessToken, UpdatePlayerProgressionRequestDto progression);
+        Task<ApiResult<TelemetryBatchResponseDto>> PostTelemetryBatchAsync(string accessToken, TelemetryBatchRequestDto batch);
     }
 }

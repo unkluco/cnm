@@ -49,6 +49,9 @@ namespace LightSouls.Progression.Tests
                 PutCalls++;
                 return Task.FromResult(PutHandler != null ? PutHandler(accessToken, progression) : ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
             }
+
+            public Task<ApiResult<TelemetryBatchResponseDto>> PostTelemetryBatchAsync(string accessToken, TelemetryBatchRequestDto batch)
+                => Task.FromResult(ApiResult<TelemetryBatchResponseDto>.Ok(200, new TelemetryBatchResponseDto()));
         }
 
         [SetUp]

@@ -88,6 +88,12 @@ namespace LightSouls.Account.Tests
                 TotalCalls++;
                 return Task.FromResult(ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
             }
+
+            public Task<ApiResult<TelemetryBatchResponseDto>> PostTelemetryBatchAsync(string accessToken, TelemetryBatchRequestDto batch)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<TelemetryBatchResponseDto>.Ok(200, new TelemetryBatchResponseDto()));
+            }
         }
 
         [SetUp]

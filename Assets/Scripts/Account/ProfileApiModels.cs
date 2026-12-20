@@ -224,4 +224,29 @@ namespace LightSouls.Account
         public int progressionVersion;
         public string updatedAt;
     }
+
+    [Serializable]
+    public class TelemetryEventDto
+    {
+        public string eventType;
+        public string status;
+        public float metricMs;
+        public string detail;
+        public string occurredAtUtc;
+    }
+
+    [Serializable]
+    public class TelemetryBatchRequestDto
+    {
+        public string sessionId;
+        public string clientVersion;
+        public List<TelemetryEventDto> events = new List<TelemetryEventDto>();
+    }
+
+    [Serializable]
+    public class TelemetryBatchResponseDto
+    {
+        public int accepted;
+        public string receivedAt;
+    }
 }

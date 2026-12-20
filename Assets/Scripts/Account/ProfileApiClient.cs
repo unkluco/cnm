@@ -92,6 +92,11 @@ namespace LightSouls.Account
             return SendJsonAsync<PlayerProgressionDto>("PUT", "/v1/me/progression", JsonUtility.ToJson(progression), accessToken);
         }
 
+        public Task<ApiResult<TelemetryBatchResponseDto>> PostTelemetryBatchAsync(string accessToken, TelemetryBatchRequestDto batch)
+        {
+            return SendJsonAsync<TelemetryBatchResponseDto>("POST", "/v1/telemetry/events", JsonUtility.ToJson(batch), accessToken);
+        }
+
         private async Task<ApiResult<T>> SendJsonAsync<T>(string method, string path, string jsonBody, string accessToken)
         {
             if (config == null)

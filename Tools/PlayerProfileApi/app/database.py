@@ -1,6 +1,6 @@
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import random
@@ -230,6 +230,27 @@ class PlayerDatabase:
                 );
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    client_version TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT '',
+                    metric_ms REAL NOT NULL DEFAULT 0.0,
+                    detail TEXT NOT NULL DEFAULT '',
+                    occurred_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_telemetry_received_at
+                ON telemetry_events (received_at, event_type);
+                """
+            )
             conn.commit()
 
     def create_player(
@@ -264,7 +285,28 @@ class PlayerDatabase:
                         created_at,
                     ),
                 )
-                conn.commit()
+                conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS telemetry_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    client_version TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT '',
+                    metric_ms REAL NOT NULL DEFAULT 0.0,
+                    detail TEXT NOT NULL DEFAULT '',
+                    occurred_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_telemetry_received_at
+                ON telemetry_events (received_at, event_type);
+                """
+            )
+            conn.commit()
         except sqlite3.IntegrityError as exc:
             raise DuplicateUsernameError("Username already exists.") from exc
 
@@ -699,6 +741,89 @@ class PlayerDatabase:
             )
 
         return self._run_write_tx(_write)
+
+    def insert_telemetry_batch(
+        self,
+        session_id: str,
+        client_version: str,
+        events: list[dict[str, Any]],
+    ) -> tuple[int, str]:
+        """Batch-insert privacy-filtered telemetry events inside a WAL write transaction."""
+        received_at = datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                session_id,
+                client_version,
+                str(ev["eventType"]),
+                str(ev.get("status", ""))[:48],
+                max(0.0, float(ev.get("metricMs", 0.0))),
+                str(ev.get("detail", ""))[:256],
+                str(ev.get("occurredAtUtc") or received_at)[:64],
+                received_at,
+            )
+            for ev in events
+        ]
+
+        def _write(conn: sqlite3.Connection) -> int:
+            conn.executemany(
+                """
+                INSERT INTO telemetry_events (
+                    session_id, client_version, event_type, status, metric_ms, detail, occurred_at, received_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                rows,
+            )
+            return len(rows)
+
+        count = self._run_write_tx(_write)
+        return count, received_at
+
+    def get_telemetry_summary(self, days: int = 7) -> dict[str, Any]:
+        """Return aggregated privacy-preserving telemetry counts for the trailing window."""
+        safe_days = max(1, min(90, int(days)))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days)).isoformat()
+        with closing(self._connect()) as conn:
+            totals_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_events,
+                    COUNT(DISTINCT session_id) AS unique_sessions,
+                    SUM(CASE WHEN event_type = 'room_cleared' THEN 1 ELSE 0 END) AS rooms_cleared,
+                    SUM(CASE WHEN event_type = 'player_died' THEN 1 ELSE 0 END) AS player_deaths,
+                    SUM(CASE WHEN event_type = 'boss_defeated' THEN 1 ELSE 0 END) AS bosses_defeated,
+                    SUM(CASE WHEN event_type = 'daily_completed' THEN 1 ELSE 0 END) AS daily_completed,
+                    SUM(CASE WHEN event_type = 'crash_breadcrumb' THEN 1 ELSE 0 END) AS crash_breadcrumbs
+                FROM telemetry_events
+                WHERE received_at >= ?;
+                """,
+                (cutoff,),
+            ).fetchone()
+            rune_rows = conn.execute(
+                """
+                SELECT status, COUNT(*) AS cnt
+                FROM telemetry_events
+                WHERE received_at >= ? AND event_type = 'rune_cast'
+                GROUP BY status;
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        rune_by_status = {
+            (row["status"] or "unknown"): int(row["cnt"])
+            for row in rune_rows
+        }
+        return {
+            "days": safe_days,
+            "totalEvents": int(totals_row["total_events"] or 0),
+            "uniqueSessions": int(totals_row["unique_sessions"] or 0),
+            "runeCastByStatus": rune_by_status,
+            "roomsCleared": int(totals_row["rooms_cleared"] or 0),
+            "playerDeaths": int(totals_row["player_deaths"] or 0),
+            "bossesDefeated": int(totals_row["bosses_defeated"] or 0),
+            "dailyCompleted": int(totals_row["daily_completed"] or 0),
+            "crashBreadcrumbs": int(totals_row["crash_breadcrumbs"] or 0),
+        }
 
     @staticmethod
     def _compute_daily_rank(

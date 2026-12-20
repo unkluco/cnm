@@ -39,6 +39,9 @@ from app.schemas import (
     SCHEMA_VERSION,
     SaveSlotRecord,
     SubmitDailyReplayResponse,
+    TelemetryBatchRequest,
+    TelemetryBatchResponse,
+    TelemetrySummaryResponse,
     UpdatePlayerProgressionRequest,
     UpdatePlayerSaveRequest,
     UpdateStatsRequest,
@@ -57,7 +60,28 @@ from app.security import (
 
 APP_VERSION = "1.0.0"
 
-_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/", "/v1/me/")
+_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/", "/v1/me/", "/v1/telemetry/")
+_MAX_TELEMETRY_BYTES = 32768
+_FORBIDDEN_TELEMETRY_KEYS = frozenset({
+    "points", "strokes", "rawstroke", "rawstrokes",
+    "email", "password", "passwd", "token", "accesstoken", "jwt", "secret",
+})
+
+
+def _contains_forbidden_telemetry_key(obj) -> Optional[str]:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.strip().lower() in _FORBIDDEN_TELEMETRY_KEYS:
+                return k
+            found = _contains_forbidden_telemetry_key(v)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _contains_forbidden_telemetry_key(item)
+            if found is not None:
+                return found
+    return None
 
 
 class SecurityHeadersMiddleware:
@@ -745,6 +769,64 @@ def create_app(
             progressionVersion=saved.progression_version,
             updatedAt=saved.updated_at,
         )
+
+    @app.post("/v1/telemetry/events", response_model=TelemetryBatchResponse, tags=["Telemetry"])
+    async def ingest_telemetry_events(
+        request: Request,
+        container: AppStateContainer = Depends(get_container),
+    ) -> TelemetryBatchResponse:
+        raw_body = await request.body()
+        if len(raw_body) > _MAX_TELEMETRY_BYTES:
+            _raise_api_error(
+                status_code=413,
+                code="TELEMETRY_PAYLOAD_TOO_LARGE",
+                message=f"Telemetry payload exceeds {_MAX_TELEMETRY_BYTES} bytes.",
+                retryable=False,
+            )
+
+        try:
+            raw_payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code="INVALID_TELEMETRY_JSON",
+                message="Telemetry body must be valid UTF-8 JSON.",
+                retryable=False,
+            )
+
+        forbidden = _contains_forbidden_telemetry_key(raw_payload)
+        if forbidden is not None:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="TELEMETRY_PII_REJECTED",
+                message=f"Forbidden field rejected for privacy: {forbidden}.",
+                retryable=False,
+            )
+
+        try:
+            validated = TelemetryBatchRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_TELEMETRY_SCHEMA",
+                message=f"Invalid telemetry payload: {exc.error_count()} validation error(s).",
+                retryable=False,
+            )
+
+        accepted, received_at = container.db.insert_telemetry_batch(
+            session_id=validated.sessionId,
+            client_version=validated.clientVersion,
+            events=[ev.model_dump() for ev in validated.events],
+        )
+        return TelemetryBatchResponse(accepted=accepted, receivedAt=received_at)
+
+    @app.get("/v1/telemetry/summary", response_model=TelemetrySummaryResponse, tags=["Telemetry"])
+    async def telemetry_summary(
+        days: int = Query(default=7, ge=1, le=90),
+        container: AppStateContainer = Depends(get_container),
+    ) -> TelemetrySummaryResponse:
+        summary = container.db.get_telemetry_summary(days=days)
+        return TelemetrySummaryResponse(**summary)
 
     return app
 
