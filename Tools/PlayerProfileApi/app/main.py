@@ -53,6 +53,42 @@ from app.security import (
 
 APP_VERSION = "1.0.0"
 
+_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/")
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware adding defensive HTTP response headers without body buffering."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        no_cache = path.startswith(_NO_CACHE_PREFIXES)
+
+        async def send_with_headers(message) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or [])
+                existing = {name.lower() for name, _ in raw_headers}
+                defaults = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                ]
+                if no_cache:
+                    defaults.append((b"cache-control", b"no-store"))
+                for key, value in defaults:
+                    if key not in existing:
+                        raw_headers.append((key, value))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
 
 class AppStateContainer:
     """Chứa các dependency dùng chung trong vòng đời ứng dụng."""
@@ -136,6 +172,7 @@ def create_app(
         version=APP_VERSION,
         lifespan=lifespan,
     )
+    app.add_middleware(SecurityHeadersMiddleware)
     app.state.container = state
 
     @app.exception_handler(HTTPException)
