@@ -1,6 +1,8 @@
 using System.Collections.Generic;
 using LightSouls.Combat;
+using LightSouls.Combat.Enemies;
 using LightSouls.Combat.Items;
+using LightSouls.Combat.Juice;
 using LightSouls.Combat.UI;
 using LightSouls.Combat.Effects;
 using LightSouls.Combat.Bosses;
@@ -78,6 +80,12 @@ namespace LightSouls.Game
         [Tooltip("Xác suất về sảnh mua đồ. Phần còn lại sẽ đưa người chơi vào một loại ngục khác.")]
         [SerializeField, Range(0f, 1f)] private float returnToShopChance = 0.5f;
 
+        [Header("Combat Juice & AI Director")]
+        [SerializeField] private bool enableHitStop = true;
+        [SerializeField, Range(0f, 1f)] private float hitStopMinImpactStrength = 0.6f;
+        [SerializeField, Range(0.01f, 0.08f)] private float hitStopDuration = 0.045f;
+        [SerializeField] private bool enableRoomCombatDirector = true;
+
         private PlayerController player;
         private Transform levelExitPoint;
         private RoomLifecycleController exitRoom;
@@ -88,6 +96,8 @@ namespace LightSouls.Game
         private BossKind? currentBossKind;
         private CraftingCatalogSO craftingCatalog;
         private DungeonArrivalBanner arrivalBanner;
+        private SafeHitStopController hitStopController;
+        private readonly Dictionary<RoomModule, RoomCombatDirectorBridge> roomDirectorBridges = new Dictionary<RoomModule, RoomCombatDirectorBridge>();
         private readonly List<RoomLifecycleController> subscribedRooms = new List<RoomLifecycleController>();
         private bool isFinished;
         private bool mustLeaveExitArea;
@@ -99,6 +109,46 @@ namespace LightSouls.Game
         {
             get => returnToShopChance;
             set => returnToShopChance = Mathf.Clamp01(value);
+        }
+        public SafeHitStopController HitStopController => hitStopController;
+        public bool EnableHitStop
+        {
+            get => enableHitStop;
+            set => SetHitStopEnabled(value);
+        }
+        public bool EnableRoomCombatDirector
+        {
+            get => enableRoomCombatDirector;
+            set => enableRoomCombatDirector = value;
+        }
+        public int BoundDirectorBridgeCount => roomDirectorBridges.Count;
+        public RoomCombatDirectorBridge ActiveCombatDirectorBridge =>
+            roomInCombat != null && roomDirectorBridges.TryGetValue(roomInCombat, out var bridge) ? bridge : null;
+
+        private void SetHitStopEnabled(bool value)
+        {
+            enableHitStop = value;
+            if (value)
+            {
+                EnsureHitStopController();
+            }
+            else if (hitStopController != null)
+            {
+                hitStopController.CancelHitStop();
+            }
+        }
+
+        private SafeHitStopController EnsureHitStopController()
+        {
+            if (hitStopController == null)
+            {
+                hitStopController = GetComponent<SafeHitStopController>();
+            }
+            if (hitStopController == null)
+            {
+                hitStopController = gameObject.AddComponent<SafeHitStopController>();
+            }
+            return hitStopController;
         }
 
         private void Awake()
@@ -118,10 +168,19 @@ namespace LightSouls.Game
             {
                 pauseMenu.PausedChanged += HandlePausedChanged;
             }
+
+            if (enableHitStop)
+            {
+                EnsureHitStopController();
+            }
+            CombatImpactFeedback.Impact += HandleCombatImpact;
         }
 
         private void OnDestroy()
         {
+            CombatImpactFeedback.Impact -= HandleCombatImpact;
+            roomDirectorBridges.Clear();
+
             if (dungeonGenerator != null)
             {
                 dungeonGenerator.OnDungeonGenerated -= HandleDungeonGenerated;
@@ -193,6 +252,7 @@ namespace LightSouls.Game
             levelExitPoint = context.LevelExitPoint;
             runtimeContext = context;
             nextTreasureRoomIndex = 0;
+            roomDirectorBridges.Clear();
             RunState.RecordDungeonEntry();
             SpawnPlayer(context.PlayerSpawnPoint);
 
@@ -206,6 +266,17 @@ namespace LightSouls.Game
 
                 lifecycle.OnRoomEnteredCombat += HandleRoomEnteredCombat;
                 subscribedRooms.Add(lifecycle);
+
+                if (enableRoomCombatDirector && lifecycle.RequiresCombatLock)
+                {
+                    RoomCombatDirectorBridge bridge = room.GetComponent<RoomCombatDirectorBridge>();
+                    if (bridge == null)
+                    {
+                        bridge = room.gameObject.AddComponent<RoomCombatDirectorBridge>();
+                    }
+                    bridge.Bind(lifecycle, null, player != null ? player.transform : null);
+                    roomDirectorBridges[room] = bridge;
+                }
 
                 if (room.RoomType == RoomType.Exit)
                 {
@@ -520,8 +591,35 @@ namespace LightSouls.Game
             FinishGameDefeat();
         }
 
+        private void HandleCombatImpact(Vector3 point, float strength)
+        {
+            // Skip fast-forward harnesses (e.g. Time.timeScale = 5f) so automated suites are never slowed or clobbered.
+            if (!enableHitStop || hitStopController == null || isFinished ||
+                Time.timeScale <= 0f || Time.timeScale > 1.5f || strength < hitStopMinImpactStrength)
+            {
+                return;
+            }
+
+            float t = Mathf.InverseLerp(hitStopMinImpactStrength, 1f, strength);
+            float duration = Mathf.Lerp(0.025f, hitStopDuration, t);
+            hitStopController.TriggerHitStop(duration);
+        }
+
         private void HandlePausedChanged(bool paused)
         {
+            if (hitStopController != null)
+            {
+                hitStopController.SetExternallyPaused(paused);
+                // PauseMenuController snapshots Time.timeScale before invoking PausedChanged(true);
+                // recover baseline speed if pause happened mid-hit-stop.
+                if (!paused && Time.timeScale > 0f && Time.timeScale < 0.5f &&
+                    hitStopController.SlowTimeScale > 0f &&
+                    Mathf.Approximately(Time.timeScale, hitStopController.SlowTimeScale))
+                {
+                    Time.timeScale = 1f;
+                }
+            }
+
             // Balo đang mở thì giữ khóa di chuyển sau khi bỏ tạm dừng; balo tự mở lại khi đóng.
             if (player != null && !isFinished && !player.IsDead && !(backpack != null && backpack.IsOpen))
             {
@@ -628,13 +726,43 @@ namespace LightSouls.Game
                 currentBossKind = enemySpawner.ActiveBoss.Kind;
                 targetRoom.GetComponent<BossArenaDressing>()?.Apply(enemySpawner.ActiveBoss.Definition);
                 if (cameraFollow != null) cameraFollow.SetBossFocus(enemySpawner.ActiveBoss);
+                if (enableRoomCombatDirector && roomDirectorBridges.TryGetValue(targetRoom, out var bossBridge) && bossBridge != null)
+                {
+                    AttachEnemiesInRoom(bossBridge, targetRoom);
+                }
                 CombatToast.Show($"Sandbox: Đã gọi lại Boss {enemySpawner.ActiveBoss.Definition.Title}");
                 return true;
             }
 
             enemySpawner.SpawnWave(targetRoom.EnemySpawnPoints);
+            if (enableRoomCombatDirector && roomDirectorBridges.TryGetValue(targetRoom, out var bridge) && bridge != null)
+            {
+                AttachEnemiesInRoom(bridge, targetRoom);
+            }
             CombatToast.Show("Sandbox: Đã spawn lại quái trong phòng.");
             return true;
+        }
+
+        private static void AttachEnemiesInRoom(RoomCombatDirectorBridge bridge, RoomModule room)
+        {
+            if (bridge == null || room == null) return;
+            EnemyBase[] allEnemies = FindObjectsByType<EnemyBase>(FindObjectsSortMode.None);
+            if (allEnemies == null || allEnemies.Length == 0) return;
+            Bounds bounds = room.GetCurrentWorldBounds();
+            bounds.Expand(new Vector3(0.5f, 1.0f, 0.5f));
+            var inRoom = new List<EnemyBase>(allEnemies.Length);
+            for (int i = 0; i < allEnemies.Length; i++)
+            {
+                EnemyBase enemy = allEnemies[i];
+                if (enemy != null && !enemy.IsDead && bounds.Contains(enemy.transform.position))
+                {
+                    inRoom.Add(enemy);
+                }
+            }
+            if (inRoom.Count > 0)
+            {
+                bridge.AttachToRoomEnemies(inRoom);
+            }
         }
 
         public bool SandboxTeleportToBossRoom()
