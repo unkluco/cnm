@@ -1,0 +1,551 @@
+using System.Collections.Generic;
+using LightSouls.Combat.Bosses;
+using LightSouls.Common;
+using UnityEngine;
+
+namespace LightSouls.Combat.Director
+{
+    /// <summary>
+    /// Coordinates registered enemy adapters with a shared attack-token pool, tactical rings,
+    /// immediate status/boss-phase revocation, and gizmo diagnostics.
+    /// </summary>
+    [DisallowMultipleComponent]
+    public sealed class CombatDirector : MonoBehaviour
+    {
+        private sealed class AdapterEntry
+        {
+            public DirectedEnemyAdapter Adapter;
+            public BossEnemy SubscribedBoss;
+            public int LastBossPhase;
+            public float WaitSeconds;
+            public Vector3 SlotPosition;
+            public bool HasSlot;
+            public bool SlotBlocked;
+            public bool HasLos = true;
+        }
+
+        private enum SlotGizmoState
+        {
+            Free,
+            Occupied,
+            Blocked
+        }
+
+        [SerializeField] private CombatDirectorConfig config = new CombatDirectorConfig();
+        [SerializeField] private Transform target;
+
+        private readonly List<DirectedEnemyAdapter> _adapters = new List<DirectedEnemyAdapter>(16);
+        private readonly List<AdapterEntry> _entries = new List<AdapterEntry>(16);
+        private readonly Dictionary<int, AdapterEntry> _entryByAgentId = new Dictionary<int, AdapterEntry>(16);
+        private readonly List<TokenRequest> _pendingRequests = new List<TokenRequest>(16);
+        private readonly List<AttackTokenLease> _grantedLeases = new List<AttackTokenLease>(8);
+
+        private readonly List<AdapterEntry> _innerCandidates = new List<AdapterEntry>(16);
+        private readonly List<AdapterEntry> _outerCandidates = new List<AdapterEntry>(16);
+        private readonly List<Vector3> _candidatePositions = new List<Vector3>(16);
+
+        private Vector3[] _innerRingSlots;
+        private Vector3[] _outerRingSlots;
+        private SlotGizmoState[] _innerSlotStates;
+        private SlotGizmoState[] _outerSlotStates;
+        private int[] _assignmentScratch;
+
+        private AttackTokenPool _tokenPool;
+
+        public CombatDirectorConfig Config => config;
+        public AttackTokenPool TokenPool => EnsureTokenPool();
+        public Transform Target => target;
+        public int RegisteredCount => _adapters.Count;
+        public int ActiveLeaseCount => EnsureTokenPool().ActiveLeaseCount;
+        public int UsedTokenBudget => EnsureTokenPool().UsedBudget;
+        public int AvailableTokenBudget => EnsureTokenPool().AvailableBudget;
+        public IReadOnlyList<DirectedEnemyAdapter> RegisteredAdapters => _adapters;
+
+        public static CombatDirector FindActive()
+        {
+            return FindAnyObjectByType<CombatDirector>();
+        }
+
+        private void Awake()
+        {
+            EnsureInitialized();
+        }
+
+        private void Update()
+        {
+            TickDirector(Time.time, Time.deltaTime);
+        }
+
+        private void OnDestroy()
+        {
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                UnsubscribeBoss(_entries[i]);
+            }
+            _entries.Clear();
+            _adapters.Clear();
+            _entryByAgentId.Clear();
+            _tokenPool?.Clear();
+        }
+
+        public void SetConfig(CombatDirectorConfig newConfig)
+        {
+            config = newConfig ?? new CombatDirectorConfig();
+            _tokenPool = new AttackTokenPool(config);
+            AllocateRingBuffers();
+        }
+
+        public void SetTarget(Transform newTarget)
+        {
+            target = newTarget;
+        }
+
+        public void Register(DirectedEnemyAdapter adapter)
+        {
+            if (adapter == null) return;
+            EnsureInitialized();
+
+            if (_entryByAgentId.ContainsKey(adapter.AgentId)) return;
+
+            var entry = new AdapterEntry
+            {
+                Adapter = adapter,
+                HasLos = true
+            };
+
+            if (adapter.Boss != null)
+            {
+                entry.SubscribedBoss = adapter.Boss;
+                entry.LastBossPhase = adapter.Boss.Phase;
+                adapter.Boss.StateChanged += HandleBossStateChanged;
+            }
+
+            _adapters.Add(adapter);
+            _entries.Add(entry);
+            _entryByAgentId[adapter.AgentId] = entry;
+        }
+
+        public void Unregister(DirectedEnemyAdapter adapter)
+        {
+            if (adapter == null) return;
+            int agentId = adapter.AgentId;
+            if (!_entryByAgentId.TryGetValue(agentId, out AdapterEntry entry))
+            {
+                return;
+            }
+
+            UnsubscribeBoss(entry);
+            _entryByAgentId.Remove(agentId);
+            _entries.Remove(entry);
+            _adapters.Remove(adapter);
+
+            if (_tokenPool != null && _tokenPool.RevokeAgent(agentId, Time.time, false))
+            {
+                adapter.HandleTokenRevoked();
+            }
+        }
+
+        public void ForceRevokeAgent(int agentId, bool applyCooldown = false)
+        {
+            bool revoked = EnsureTokenPool().RevokeAgent(agentId, Time.time, applyCooldown);
+            if (_entryByAgentId.TryGetValue(agentId, out AdapterEntry entry) && entry.Adapter != null)
+            {
+                entry.WaitSeconds = 0f;
+                if (revoked) entry.Adapter.HandleTokenRevoked();
+            }
+        }
+
+        public void TickDirector(float now, float dt)
+        {
+            EnsureInitialized();
+            ResolveTargetIfMissing();
+
+            AttackTokenPool pool = EnsureTokenPool();
+            pool.Tick(now);
+
+            // Sweep dead references and handle immediate stun/charm/death/expiry revocations.
+            for (int i = _entries.Count - 1; i >= 0; i--)
+            {
+                AdapterEntry entry = _entries[i];
+                if (entry.Adapter == null || !entry.Adapter.isActiveAndEnabled)
+                {
+                    UnsubscribeBoss(entry);
+                    int staleId = entry.Adapter != null ? entry.Adapter.AgentId : -1;
+                    if (staleId >= 0)
+                    {
+                        pool.RevokeAgent(staleId, now, false);
+                        _entryByAgentId.Remove(staleId);
+                    }
+                    else
+                    {
+                        RemoveDeadEntryKey(entry);
+                    }
+                    _entries.RemoveAt(i);
+                    _adapters.RemoveAt(i);
+                    continue;
+                }
+
+                DirectedEnemyAdapter adapter = entry.Adapter;
+                bool hasPoolToken = pool.HasActiveToken(adapter.AgentId);
+
+                if (adapter.IsIncapacitated)
+                {
+                    if (hasPoolToken) pool.RevokeAgent(adapter.AgentId, now, false);
+                    entry.WaitSeconds = 0f;
+                    adapter.HandleTokenRevoked();
+                    continue;
+                }
+
+                if (adapter.HasToken && !hasPoolToken)
+                {
+                    adapter.HandleTokenRevoked();
+                }
+            }
+
+            Vector3 targetPos = target != null ? target.position : transform.position;
+            UpdateLineOfSight(targetPos);
+            AssignRingSlots(targetPos);
+            EvaluateTokens(now, dt, targetPos);
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                if (entry.Adapter == null) continue;
+                bool hasClearPath = entry.HasSlot && !entry.SlotBlocked;
+                entry.Adapter.UpdateTacticalState(
+                    targetPos,
+                    hasClearPath || !entry.HasSlot,
+                    entry.HasLos,
+                    entry.SlotPosition,
+                    entry.HasSlot,
+                    dt);
+            }
+        }
+
+        private void HandleBossStateChanged(BossEnemy boss)
+        {
+            if (boss == null) return;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                if (entry.SubscribedBoss != boss) continue;
+
+                bool phaseChanged = boss.Phase != entry.LastBossPhase;
+                entry.LastBossPhase = boss.Phase;
+
+                if (phaseChanged || boss.IsDead || boss.IsStunned)
+                {
+                    float now = Time.time;
+                    EnsureTokenPool().RevokeAgent(entry.Adapter.AgentId, now, false);
+                    entry.WaitSeconds = 0f;
+                    entry.Adapter.HandleTokenRevoked();
+
+                    if (phaseChanged)
+                    {
+                        RevokeAllActiveTokens(now);
+                    }
+                }
+                break;
+            }
+        }
+
+        private void RevokeAllActiveTokens(float now)
+        {
+            AttackTokenPool pool = EnsureTokenPool();
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                if (entry.Adapter == null) continue;
+                if (pool.RevokeAgent(entry.Adapter.AgentId, now, false))
+                {
+                    entry.WaitSeconds = 0f;
+                    entry.Adapter.HandleTokenRevoked();
+                }
+            }
+        }
+
+        private void UpdateLineOfSight(Vector3 targetPos)
+        {
+            int mask = config.ObstacleLayerMask;
+            Vector3 targetEye = targetPos + Vector3.up * 0.9f;
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                if (entry.Adapter == null || mask == 0)
+                {
+                    entry.HasLos = true;
+                    continue;
+                }
+
+                Vector3 agentEye = entry.Adapter.transform.position + Vector3.up * 0.9f;
+                entry.HasLos = !Physics.Linecast(agentEye, targetEye, mask, QueryTriggerInteraction.Ignore);
+            }
+        }
+
+        private void AssignRingSlots(Vector3 targetPos)
+        {
+            int slotCount = Mathf.Max(1, config.SlotCount);
+            if (_innerRingSlots == null || _innerRingSlots.Length != slotCount)
+            {
+                AllocateRingBuffers();
+            }
+
+            TacticalSlotPlanner.ComputeRingPositions(targetPos, config.InnerRingRadius, slotCount, _innerRingSlots);
+            TacticalSlotPlanner.ComputeRingPositions(targetPos, config.OuterRingRadius, slotCount, _outerRingSlots);
+
+            for (int i = 0; i < slotCount; i++)
+            {
+                _innerSlotStates[i] = SlotGizmoState.Free;
+                _outerSlotStates[i] = SlotGizmoState.Free;
+            }
+
+            _innerCandidates.Clear();
+            _outerCandidates.Clear();
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                entry.HasSlot = false;
+                entry.SlotBlocked = false;
+                if (entry.Adapter == null || entry.Adapter.IsIncapacitated) continue;
+
+                if (entry.Adapter.Role == CombatRole.Ranged)
+                {
+                    _outerCandidates.Add(entry);
+                }
+                else
+                {
+                    _innerCandidates.Add(entry);
+                }
+            }
+
+            AssignGroupToRing(_innerCandidates, _innerRingSlots, _innerSlotStates, targetPos, _outerCandidates);
+            AssignGroupToRing(_outerCandidates, _outerRingSlots, _outerSlotStates, targetPos, null);
+        }
+
+        private void AssignGroupToRing(
+            List<AdapterEntry> group,
+            Vector3[] ringSlots,
+            SlotGizmoState[] gizmoStates,
+            Vector3 targetPos,
+            List<AdapterEntry> overflow)
+        {
+            if (group.Count == 0) return;
+
+            EnsureAssignmentScratch(group.Count);
+            _candidatePositions.Clear();
+            for (int i = 0; i < group.Count; i++)
+            {
+                _candidatePositions.Add(group[i].Adapter.transform.position);
+            }
+
+            TacticalSlotPlanner.AssignSlots(targetPos, _candidatePositions, ringSlots, _assignmentScratch);
+
+            for (int i = 0; i < group.Count; i++)
+            {
+                AdapterEntry entry = group[i];
+                int slotIdx = _assignmentScratch[i];
+                if (slotIdx < 0)
+                {
+                    if (overflow != null) overflow.Add(entry);
+                    continue;
+                }
+
+                Vector3 candidate = ringSlots[slotIdx];
+                bool safe = TacticalSlotPlanner.TryResolveSafeSlot(
+                    candidate,
+                    targetPos,
+                    config.ObstacleLayerMask,
+                    out Vector3 safePos);
+
+                entry.HasSlot = true;
+                entry.SlotPosition = safePos;
+                entry.SlotBlocked = !safe;
+                gizmoStates[slotIdx] = safe ? SlotGizmoState.Occupied : SlotGizmoState.Blocked;
+            }
+        }
+
+        private void EvaluateTokens(float now, float dt, Vector3 targetPos)
+        {
+            AttackTokenPool pool = EnsureTokenPool();
+            _pendingRequests.Clear();
+
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                DirectedEnemyAdapter adapter = entry.Adapter;
+                if (adapter == null || adapter.IsIncapacitated) continue;
+
+                if (pool.HasActiveToken(adapter.AgentId))
+                {
+                    entry.WaitSeconds = 0f;
+                    continue;
+                }
+
+                entry.WaitSeconds += dt > 0f ? dt : 0f;
+                float distance = Vector3.Distance(adapter.transform.position, targetPos);
+                _pendingRequests.Add(new TokenRequest(
+                    adapter.AgentId,
+                    adapter.Role,
+                    adapter.TokenCost,
+                    distance,
+                    entry.HasLos,
+                    entry.WaitSeconds,
+                    adapter.IsBossImmune));
+            }
+
+            if (_pendingRequests.Count == 0) return;
+
+            pool.EvaluatePendingRequests(_pendingRequests, now, _grantedLeases);
+
+            for (int i = 0; i < _grantedLeases.Count; i++)
+            {
+                AttackTokenLease lease = _grantedLeases[i];
+                if (_entryByAgentId.TryGetValue(lease.AgentId, out AdapterEntry entry) && entry.Adapter != null)
+                {
+                    entry.WaitSeconds = 0f;
+                    entry.Adapter.HandleTokenGranted(lease);
+                }
+            }
+        }
+
+        private void EnsureInitialized()
+        {
+            if (config == null) config = new CombatDirectorConfig();
+            if (_tokenPool == null) _tokenPool = new AttackTokenPool(config);
+            if (_innerRingSlots == null || _innerRingSlots.Length != Mathf.Max(1, config.SlotCount))
+            {
+                AllocateRingBuffers();
+            }
+        }
+
+        private AttackTokenPool EnsureTokenPool()
+        {
+            if (_tokenPool == null)
+            {
+                if (config == null) config = new CombatDirectorConfig();
+                _tokenPool = new AttackTokenPool(config);
+            }
+            return _tokenPool;
+        }
+
+        private void AllocateRingBuffers()
+        {
+            int slotCount = Mathf.Max(1, config.SlotCount);
+            _innerRingSlots = new Vector3[slotCount];
+            _outerRingSlots = new Vector3[slotCount];
+            _innerSlotStates = new SlotGizmoState[slotCount];
+            _outerSlotStates = new SlotGizmoState[slotCount];
+        }
+
+        private void EnsureAssignmentScratch(int count)
+        {
+            if (_assignmentScratch == null || _assignmentScratch.Length < count)
+            {
+                _assignmentScratch = new int[Mathf.Max(count, 8)];
+            }
+        }
+
+        private void ResolveTargetIfMissing()
+        {
+            if (target != null) return;
+            GameObject playerObj = GameObject.FindWithTag("Player");
+            if (playerObj != null)
+            {
+                target = playerObj.transform;
+                return;
+            }
+            PlayerController pc = FindAnyObjectByType<PlayerController>();
+            if (pc != null)
+            {
+                target = pc.transform;
+            }
+        }
+
+        private void UnsubscribeBoss(AdapterEntry entry)
+        {
+            if (entry != null && entry.SubscribedBoss != null)
+            {
+                entry.SubscribedBoss.StateChanged -= HandleBossStateChanged;
+                entry.SubscribedBoss = null;
+            }
+        }
+
+        private void RemoveDeadEntryKey(AdapterEntry entry)
+        {
+            int removeKey = -1;
+            bool found = false;
+            foreach (var kvp in _entryByAgentId)
+            {
+                if (kvp.Value == entry)
+                {
+                    removeKey = kvp.Key;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) _entryByAgentId.Remove(removeKey);
+        }
+
+        private void OnDrawGizmosSelected()
+        {
+            CombatDirectorConfig cfg = config ?? new CombatDirectorConfig();
+            Vector3 center = target != null ? target.position : transform.position;
+            int slotCount = Mathf.Max(1, cfg.SlotCount);
+
+            DrawRingGizmo(center, cfg.InnerRingRadius, _innerRingSlots, _innerSlotStates, slotCount);
+            DrawRingGizmo(center, cfg.OuterRingRadius, _outerRingSlots, _outerSlotStates, slotCount);
+
+            if (_tokenPool == null || _entries.Count == 0) return;
+            Gizmos.color = Color.red;
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                if (entry.Adapter == null) continue;
+                if (_tokenPool.HasActiveToken(entry.Adapter.AgentId))
+                {
+                    Gizmos.DrawLine(center + Vector3.up * 0.5f, entry.Adapter.transform.position + Vector3.up * 0.5f);
+                }
+            }
+        }
+
+        private static void DrawRingGizmo(
+            Vector3 center,
+            float radius,
+            Vector3[] slots,
+            SlotGizmoState[] states,
+            int slotCount)
+        {
+            Gizmos.color = new Color(0.75f, 0.75f, 0.75f, 0.5f);
+            const int segments = 32;
+            Vector3 prev = center + new Vector3(radius, 0.1f, 0f);
+            for (int i = 1; i <= segments; i++)
+            {
+                float angle = (i / (float)segments) * Mathf.PI * 2f;
+                Vector3 next = center + new Vector3(Mathf.Cos(angle) * radius, 0.1f, Mathf.Sin(angle) * radius);
+                Gizmos.DrawLine(prev, next);
+                prev = next;
+            }
+
+            Vector3[] drawSlots = slots;
+            if (drawSlots == null || drawSlots.Length != slotCount)
+            {
+                drawSlots = TacticalSlotPlanner.ComputeRingPositions(center, radius, slotCount);
+            }
+
+            for (int i = 0; i < drawSlots.Length; i++)
+            {
+                SlotGizmoState state = states != null && i < states.Length ? states[i] : SlotGizmoState.Free;
+                switch (state)
+                {
+                    case SlotGizmoState.Occupied: Gizmos.color = Color.green; break;
+                    case SlotGizmoState.Blocked: Gizmos.color = Color.yellow; break;
+                    default: Gizmos.color = Color.gray; break;
+                }
+                Gizmos.DrawSphere(drawSlots[i] + Vector3.up * 0.15f, 0.2f);
+            }
+        }
+    }
+}
