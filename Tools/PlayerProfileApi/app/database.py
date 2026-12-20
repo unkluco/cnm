@@ -3,8 +3,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import random
 import sqlite3
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional, TypeVar
+
+T = TypeVar("T")
 
 
 class DuplicateUsernameError(Exception):
@@ -80,11 +84,45 @@ class PlayerDatabase:
         self._db_path = db_path
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, timeout=10.0)
+        conn = sqlite3.connect(self._db_path, timeout=15.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
+
+    def _run_write_tx(self, fn: Callable[[sqlite3.Connection], T]) -> T:
+        """Run fn(conn) inside BEGIN IMMEDIATE with exponential backoff + jitter on lock contention."""
+        max_attempts = 6
+        for attempt in range(max_attempts):
+            with closing(self._connect()) as conn:
+                started = False
+                try:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    started = True
+                    result = fn(conn)
+                    conn.execute("COMMIT;")
+                    return result
+                except sqlite3.OperationalError as exc:
+                    if started:
+                        try:
+                            conn.execute("ROLLBACK;")
+                        except sqlite3.Error:
+                            pass
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt < max_attempts - 1:
+                        delay = (0.015 * (2 ** attempt)) + random.uniform(0.0, 0.025)
+                        time.sleep(delay)
+                        continue
+                    raise
+                except Exception:
+                    if started:
+                        try:
+                            conn.execute("ROLLBACK;")
+                        except sqlite3.Error:
+                            pass
+                    raise
+        raise RuntimeError("Exceeded write transaction retry attempts.")
 
     def init_db(self) -> None:
         """Khởi tạo thư mục chứa DB (nếu cần) và tạo bảng players."""
@@ -271,8 +309,7 @@ class PlayerDatabase:
         updated_at = datetime.now(timezone.utc).isoformat()
         serialized_slots = json.dumps(inventory_slots, separators=(",", ":"), ensure_ascii=False)
 
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE;")
+        def _write(conn: sqlite3.Connection) -> int:
             existing = conn.execute(
                 "SELECT save_version FROM player_saves WHERE player_id = ?;",
                 (player_id,),
@@ -280,7 +317,6 @@ class PlayerDatabase:
             current_version = max(0, int(existing["save_version"])) if existing is not None else 0
 
             if expected_version is not None and current_version > expected_version:
-                conn.rollback()
                 raise SaveVersionConflictError(current_version)
 
             next_version = max(current_version, expected_version or 0) + 1
@@ -296,7 +332,9 @@ class PlayerDatabase:
                 """,
                 (player_id, safe_coins, serialized_slots, updated_at, next_version),
             )
-            conn.commit()
+            return next_version
+
+        next_version = self._run_write_tx(_write)
 
         return PlayerSaveRecord(
             player_id=player_id,
@@ -320,8 +358,7 @@ class PlayerDatabase:
         safe_ticks = max(0, int(ticks))
         submitted_at = datetime.now(timezone.utc).isoformat()
 
-        with closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE;")
+        def _write(conn: sqlite3.Connection) -> DailySubmitResult:
             receipt = conn.execute(
                 """
                 SELECT utc_day, player_id, score, ticks, submitted_at
@@ -339,7 +376,6 @@ class PlayerDatabase:
                     and int(receipt["ticks"]) == safe_ticks
                 )
                 if not matches:
-                    conn.rollback()
                     raise DailyDigestConflictError("finalDigest already submitted with different run data.")
 
                 current = conn.execute(
@@ -350,7 +386,6 @@ class PlayerDatabase:
                     """,
                     (utc_day, player_id),
                 ).fetchone()
-                conn.rollback()
 
                 if current is not None:
                     best_score = int(current["best_score"])
@@ -425,7 +460,6 @@ class PlayerDatabase:
             best_score = int(row["best_score"])
             best_ticks = int(row["best_ticks"])
             rank = self._compute_daily_rank(conn, utc_day, best_score, best_ticks, row["submitted_at"])
-            conn.commit()
 
             return DailySubmitResult(
                 utc_day=utc_day,
@@ -441,6 +475,8 @@ class PlayerDatabase:
                 final_digest=final_digest,
                 submitted_at=submitted_at,
             )
+
+        return self._run_write_tx(_write)
 
     def get_daily_leaderboard(self, utc_day: str, limit: int = 20) -> list[DailyLeaderboardEntry]:
         """Return daily leaderboard entries ordered by score DESC, ticks ASC, submitted_at ASC."""

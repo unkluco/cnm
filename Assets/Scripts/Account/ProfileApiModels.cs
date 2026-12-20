@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace LightSouls.Account
 {
@@ -154,5 +155,40 @@ namespace LightSouls.Account
             bool retryable = false,
             int retryAfterSeconds = 0)
             => new ApiResult<T>(false, statusCode, default, errorCode ?? string.Empty, errorMessage ?? string.Empty, retryable, retryAfterSeconds);
+    }
+
+    [Serializable]
+    public class DailySubmitResponseDto
+    {
+        public bool accepted;
+        public bool duplicate;
+        public bool isPersonalBest;
+        public string utcDay;
+        public int seed;
+        public int score;
+        public int ticks;
+        public int rank;
+        public int bestScore;
+        public int bestTicks;
+        public string finalDigest;
+        public string reason;
+    }
+
+    [Serializable]
+    public class DailyLeaderboardEntryDto
+    {
+        public int rank;
+        public string playerId;
+        public string displayName;
+        public int bestScore;
+        public int bestTicks;
+        public string submittedAt;
+    }
+
+    [Serializable]
+    public class DailyLeaderboardResponseDto
+    {
+        public string utcDay;
+        public List<DailyLeaderboardEntryDto> entries = new List<DailyLeaderboardEntryDto>();
     }
 }

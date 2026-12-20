@@ -64,6 +64,18 @@ namespace LightSouls.Account.Tests
                 TotalCalls++;
                 return Task.FromResult(ApiResult<PlayerSaveDto>.Fail(401, "UNEXPECTED", "Unexpected"));
             }
+
+            public Task<ApiResult<DailySubmitResponseDto>> SubmitDailyReplayAsync(string accessToken, string rawReplayJson)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<DailySubmitResponseDto>.Ok(200, new DailySubmitResponseDto()));
+            }
+
+            public Task<ApiResult<DailyLeaderboardResponseDto>> GetDailyLeaderboardAsync(string utcDay = null, int limit = 20)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<DailyLeaderboardResponseDto>.Ok(200, new DailyLeaderboardResponseDto { utcDay = utcDay ?? string.Empty }));
+            }
         }
 
         [SetUp]

@@ -60,6 +60,28 @@ namespace LightSouls.Account
             return SendJsonAsync<PlayerSaveDto>("PUT", "/me/save", JsonUtility.ToJson(save), accessToken);
         }
 
+        public Task<ApiResult<DailySubmitResponseDto>> SubmitDailyReplayAsync(string accessToken, string rawReplayJson)
+        {
+            if (string.IsNullOrWhiteSpace(rawReplayJson))
+            {
+                return Task.FromResult(ApiResult<DailySubmitResponseDto>.Fail(0, "EMPTY_REPLAY", "Replay JSON payload is empty.", false));
+            }
+
+            return SendJsonAsync<DailySubmitResponseDto>("POST", "/v1/daily/submit", rawReplayJson, accessToken);
+        }
+
+        public Task<ApiResult<DailyLeaderboardResponseDto>> GetDailyLeaderboardAsync(string utcDay = null, int limit = 20)
+        {
+            int clampedLimit = Mathf.Clamp(limit, 1, 100);
+            string path = $"/v1/daily/leaderboard?limit={clampedLimit}";
+            if (!string.IsNullOrWhiteSpace(utcDay))
+            {
+                path += "&utcDay=" + Uri.EscapeDataString(utcDay.Trim());
+            }
+
+            return SendJsonAsync<DailyLeaderboardResponseDto>("GET", path, null, null);
+        }
+
         private async Task<ApiResult<T>> SendJsonAsync<T>(string method, string path, string jsonBody, string accessToken)
         {
             if (config == null)
