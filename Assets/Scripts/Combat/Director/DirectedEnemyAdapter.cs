@@ -1,6 +1,7 @@
 using LightSouls.Combat.Bosses;
 using LightSouls.Combat.Enemies;
 using UnityEngine;
+using UnityEngine.AI;
 
 namespace LightSouls.Combat.Director
 {
@@ -19,6 +20,8 @@ namespace LightSouls.Combat.Director
         [SerializeField, Min(0.2f)] private float preferredAttackRange = 2.0f;
         [SerializeField] private bool bossImmune;
 
+        private const float RecoveryRepathCooldown = 0.35f;
+
         private int _agentId;
         private EnemyBase _enemy;
         private BossEnemy _boss;
@@ -28,6 +31,9 @@ namespace LightSouls.Combat.Director
         private AttackTokenLease _activeLease;
         private bool _hasToken;
         private bool _hasBoundComponents;
+        private float _nextRecoveryRepathAt;
+        private Vector3 _cachedRecoveryDestination;
+        private bool _hasRecoveryDestination;
 
         public int AgentId
         {
@@ -44,6 +50,8 @@ namespace LightSouls.Combat.Director
         public TacticalContext Context => EnsureContext();
         public TacticalTreeRunner TreeRunner => EnsureRunner();
         public TacticalState CurrentState => EnsureContext().DesiredState;
+        public bool IsDirected => director != null && isActiveAndEnabled;
+        public bool CanExecuteDirectedAttack => !IsDirected || HasToken;
         public bool HasToken => _hasToken;
         public AttackTokenLease ActiveLease => _activeLease;
         public Vector3 AssignedSlotPosition { get; private set; }
@@ -144,6 +152,8 @@ namespace LightSouls.Combat.Director
             BindComponents();
             EnsureRunner();
             EnsureStallTracker().Reset(transform.position);
+            _hasRecoveryDestination = false;
+            _nextRecoveryRepathAt = 0f;
 
             if (director == null)
             {
@@ -174,6 +184,84 @@ namespace LightSouls.Combat.Director
             }
         }
 
+        public void NotifyAttackCompleted()
+        {
+            if (director != null)
+            {
+                director.NotifyAttackCompleted(this);
+            }
+        }
+
+        public bool TryGetNavigationTarget(NavMeshAgent agent, Vector3 targetPos, out Vector3 destination)
+        {
+            bool pathBlocked = agent != null &&
+                               agent.isOnNavMesh &&
+                               !agent.pathPending &&
+                               agent.pathStatus != NavMeshPathStatus.PathComplete;
+            bool needsRecovery = pathBlocked || Context.IsStalled;
+
+            if (needsRecovery)
+            {
+                if (_hasRecoveryDestination && Time.time < _nextRecoveryRepathAt)
+                {
+                    destination = _cachedRecoveryDestination;
+                    return true;
+                }
+
+                float innerRadius = 2.2f;
+                float outerRadius = 4.2f;
+                int obstacleMask = 1 << 8;
+                if (director != null && director.Config != null)
+                {
+                    innerRadius = director.Config.InnerRingRadius;
+                    outerRadius = director.Config.OuterRingRadius;
+                    obstacleMask = director.Config.ObstacleLayerMask;
+                }
+
+                float primaryRadius = Role == CombatRole.Ranged ? outerRadius : innerRadius;
+                float fallbackRadius = Role == CombatRole.Ranged ? outerRadius + 1.25f : outerRadius;
+
+                Vector3 chosen;
+                if (TacticalSlotPlanner.TryFindFlankRecoverySlot(
+                        transform.position,
+                        targetPos,
+                        primaryRadius,
+                        fallbackRadius,
+                        obstacleMask,
+                        out Vector3 flankPos))
+                {
+                    chosen = flankPos;
+                }
+                else
+                {
+                    chosen = HasAssignedSlot ? AssignedSlotPosition : targetPos;
+                }
+
+                _cachedRecoveryDestination = chosen;
+                _hasRecoveryDestination = true;
+                _nextRecoveryRepathAt = Time.time + RecoveryRepathCooldown;
+                destination = chosen;
+                return true;
+            }
+
+            // Hold the recovery destination until cooldown expires so pathPending frames do not thrash it away.
+            if (_hasRecoveryDestination && Time.time < _nextRecoveryRepathAt)
+            {
+                destination = _cachedRecoveryDestination;
+                return true;
+            }
+
+            _hasRecoveryDestination = false;
+            if (!_hasToken && HasAssignedSlot)
+            {
+                destination = AssignedSlotPosition;
+                return true;
+            }
+
+            destination = targetPos;
+            return true;
+        }
+
         public void AbortTacticalTree()
         {
             _hasToken = false;
@@ -192,6 +280,8 @@ namespace LightSouls.Combat.Director
         {
             _hasToken = true;
             _activeLease = lease;
+            _hasRecoveryDestination = false;
+            _nextRecoveryRepathAt = 0f;
             EnsureContext().HasToken = true;
         }
 

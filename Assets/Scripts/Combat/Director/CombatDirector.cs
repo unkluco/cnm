@@ -51,6 +51,9 @@ namespace LightSouls.Combat.Director
         private int[] _assignmentScratch;
 
         private AttackTokenPool _tokenPool;
+        private readonly HashSet<int> _distinctAgentsGranted = new HashSet<int>();
+        private float _lastTickTime;
+        private bool _hasTicked;
 
         public CombatDirectorConfig Config => config;
         public AttackTokenPool TokenPool => EnsureTokenPool();
@@ -59,7 +62,15 @@ namespace LightSouls.Combat.Director
         public int ActiveLeaseCount => EnsureTokenPool().ActiveLeaseCount;
         public int UsedTokenBudget => EnsureTokenPool().UsedBudget;
         public int AvailableTokenBudget => EnsureTokenPool().AvailableBudget;
+        public int PeakUsedTokenBudget { get; private set; }
+        public int TotalTokensGranted { get; private set; }
+        public int TotalTokensRevoked { get; private set; }
+        public int TotalLeasesExpired { get; private set; }
+        public float MaxObservedLeaseAgeSeconds { get; private set; }
+        public int DistinctAgentsGrantedCount => _distinctAgentsGranted.Count;
         public IReadOnlyList<DirectedEnemyAdapter> RegisteredAdapters => _adapters;
+
+        private float CurrentClock => _hasTicked ? _lastTickTime : Time.time;
 
         public static CombatDirector FindActive()
         {
@@ -139,7 +150,36 @@ namespace LightSouls.Combat.Director
             _entries.Remove(entry);
             _adapters.Remove(adapter);
 
-            if (_tokenPool != null && _tokenPool.RevokeAgent(agentId, Time.time, false))
+            if (_tokenPool != null && _tokenPool.RevokeAgent(agentId, CurrentClock, false))
+            {
+                TotalTokensRevoked++;
+                adapter.HandleTokenRevoked();
+            }
+        }
+
+        public void NotifyAttackCompleted(DirectedEnemyAdapter adapter)
+        {
+            if (adapter == null) return;
+            int agentId = adapter.AgentId;
+            float now = CurrentClock;
+            AttackTokenPool pool = EnsureTokenPool();
+
+            bool released = false;
+            if (adapter.ActiveLease.IsValid && adapter.ActiveLease.AgentId == agentId)
+            {
+                released = pool.ReleaseToken(adapter.ActiveLease.LeaseId, now, true);
+            }
+            if (!released)
+            {
+                released = pool.RevokeAgent(agentId, now, true);
+            }
+
+            if (_entryByAgentId.TryGetValue(agentId, out AdapterEntry entry))
+            {
+                entry.WaitSeconds = 0f;
+            }
+
+            if (released)
             {
                 adapter.HandleTokenRevoked();
             }
@@ -147,7 +187,8 @@ namespace LightSouls.Combat.Director
 
         public void ForceRevokeAgent(int agentId, bool applyCooldown = false)
         {
-            bool revoked = EnsureTokenPool().RevokeAgent(agentId, Time.time, applyCooldown);
+            bool revoked = EnsureTokenPool().RevokeAgent(agentId, CurrentClock, applyCooldown);
+            if (revoked) TotalTokensRevoked++;
             if (_entryByAgentId.TryGetValue(agentId, out AdapterEntry entry) && entry.Adapter != null)
             {
                 entry.WaitSeconds = 0f;
@@ -160,7 +201,11 @@ namespace LightSouls.Combat.Director
             EnsureInitialized();
             ResolveTargetIfMissing();
 
+            _lastTickTime = now;
+            _hasTicked = true;
+
             AttackTokenPool pool = EnsureTokenPool();
+            ObserveLeasesBeforeTick(pool, now);
             pool.Tick(now);
 
             // Sweep dead references and handle immediate stun/charm/death/expiry revocations.
@@ -173,7 +218,7 @@ namespace LightSouls.Combat.Director
                     int staleId = entry.Adapter != null ? entry.Adapter.AgentId : -1;
                     if (staleId >= 0)
                     {
-                        pool.RevokeAgent(staleId, now, false);
+                        if (pool.RevokeAgent(staleId, now, false)) TotalTokensRevoked++;
                         _entryByAgentId.Remove(staleId);
                     }
                     else
@@ -190,7 +235,7 @@ namespace LightSouls.Combat.Director
 
                 if (adapter.IsIncapacitated)
                 {
-                    if (hasPoolToken) pool.RevokeAgent(adapter.AgentId, now, false);
+                    if (hasPoolToken && pool.RevokeAgent(adapter.AgentId, now, false)) TotalTokensRevoked++;
                     entry.WaitSeconds = 0f;
                     adapter.HandleTokenRevoked();
                     continue;
@@ -206,6 +251,9 @@ namespace LightSouls.Combat.Director
             UpdateLineOfSight(targetPos);
             AssignRingSlots(targetPos);
             EvaluateTokens(now, dt, targetPos);
+
+            int used = pool.UsedBudget;
+            if (used > PeakUsedTokenBudget) PeakUsedTokenBudget = used;
 
             for (int i = 0; i < _entries.Count; i++)
             {
@@ -236,8 +284,8 @@ namespace LightSouls.Combat.Director
 
                 if (phaseChanged || boss.IsDead || boss.IsStunned)
                 {
-                    float now = Time.time;
-                    EnsureTokenPool().RevokeAgent(entry.Adapter.AgentId, now, false);
+                    float now = CurrentClock;
+                    if (EnsureTokenPool().RevokeAgent(entry.Adapter.AgentId, now, false)) TotalTokensRevoked++;
                     entry.WaitSeconds = 0f;
                     entry.Adapter.HandleTokenRevoked();
 
@@ -259,8 +307,31 @@ namespace LightSouls.Combat.Director
                 if (entry.Adapter == null) continue;
                 if (pool.RevokeAgent(entry.Adapter.AgentId, now, false))
                 {
+                    TotalTokensRevoked++;
                     entry.WaitSeconds = 0f;
                     entry.Adapter.HandleTokenRevoked();
+                }
+            }
+        }
+
+        private void ObserveLeasesBeforeTick(AttackTokenPool pool, float now)
+        {
+            if (pool.ActiveLeaseCount <= 0) return;
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                AdapterEntry entry = _entries[i];
+                if (entry.Adapter == null) continue;
+                if (!pool.TryGetActiveLease(entry.Adapter.AgentId, out AttackTokenLease lease)) continue;
+
+                float age = now - lease.GrantedAt;
+                if (age > MaxObservedLeaseAgeSeconds)
+                {
+                    MaxObservedLeaseAgeSeconds = age;
+                }
+
+                if (now >= lease.ExpiresAt)
+                {
+                    TotalLeasesExpired++;
                 }
             }
         }
@@ -403,6 +474,8 @@ namespace LightSouls.Combat.Director
             for (int i = 0; i < _grantedLeases.Count; i++)
             {
                 AttackTokenLease lease = _grantedLeases[i];
+                TotalTokensGranted++;
+                _distinctAgentsGranted.Add(lease.AgentId);
                 if (_entryByAgentId.TryGetValue(lease.AgentId, out AdapterEntry entry) && entry.Adapter != null)
                 {
                     entry.WaitSeconds = 0f;

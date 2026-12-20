@@ -253,5 +253,192 @@ namespace LightSouls.MapGeneration.Tests
             Assert.IsFalse(tracker.Update(new Vector3(1.0f, 0f, 0f), 0.1f, false));
             Assert.IsFalse(tracker.IsStalled);
         }
+
+        [Test]
+        public void NotifyAttackCompletedReleasesWithCooldownAndHandsOffToOtherAgent()
+        {
+            var targetGo = new GameObject("Target");
+            var directorGo = new GameObject("Director");
+            var goA = new GameObject("AdapterA");
+            var goB = new GameObject("AdapterB");
+
+            try
+            {
+                targetGo.transform.position = Vector3.zero;
+                goA.transform.position = new Vector3(2f, 0f, 0f);
+                goB.transform.position = new Vector3(-2f, 0f, 0f);
+
+                var director = directorGo.AddComponent<CombatDirector>();
+                director.SetConfig(new CombatDirectorConfig
+                {
+                    MaxTokenBudget = 1,
+                    DefaultLeaseSeconds = 5f,
+                    UnitCooldownSeconds = 1.0f,
+                    ObstacleLayerMask = 0
+                });
+                director.SetTarget(targetGo.transform);
+
+                var adapterA = goA.AddComponent<DirectedEnemyAdapter>();
+                adapterA.ConfigureRole(CombatRole.MeleeFodder);
+                adapterA.SetDirector(director);
+                director.Register(adapterA);
+
+                var adapterB = goB.AddComponent<DirectedEnemyAdapter>();
+                adapterB.ConfigureRole(CombatRole.MeleeFodder);
+                adapterB.SetDirector(director);
+                director.Register(adapterB);
+
+                director.TickDirector(1.0f, 0.1f);
+                DirectedEnemyAdapter firstHolder = adapterA.HasToken ? adapterA : (adapterB.HasToken ? adapterB : null);
+                DirectedEnemyAdapter secondAgent = firstHolder == adapterA ? adapterB : adapterA;
+                Assert.NotNull(firstHolder);
+                Assert.IsFalse(secondAgent.HasToken);
+                Assert.AreEqual(1, director.TotalTokensGranted);
+                Assert.AreEqual(1, director.DistinctAgentsGrantedCount);
+                Assert.AreEqual(1, director.PeakUsedTokenBudget);
+
+                firstHolder.NotifyAttackCompleted();
+                Assert.IsFalse(firstHolder.HasToken);
+                Assert.AreEqual(0, director.UsedTokenBudget);
+                Assert.IsTrue(director.TokenPool.IsOnCooldown(firstHolder.AgentId, 1.0f));
+
+                director.TickDirector(1.1f, 0.1f);
+                Assert.IsFalse(firstHolder.HasToken);
+                Assert.IsTrue(secondAgent.HasToken, "Completed holder must enter cooldown so waiting agent receives next token.");
+                Assert.AreEqual(2, director.TotalTokensGranted);
+                Assert.AreEqual(2, director.DistinctAgentsGrantedCount);
+                Assert.AreEqual(1, director.PeakUsedTokenBudget);
+            }
+            finally
+            {
+                Object.DestroyImmediate(goA);
+                Object.DestroyImmediate(goB);
+                Object.DestroyImmediate(directorGo);
+                Object.DestroyImmediate(targetGo);
+            }
+        }
+
+        [Test]
+        public void DirectorTracksDiagnosticCountersAcrossGrantRevokeAndExpiry()
+        {
+            var targetGo = new GameObject("Target");
+            var directorGo = new GameObject("Director");
+            var goA = new GameObject("AdapterA");
+            var goB = new GameObject("AdapterB");
+
+            try
+            {
+                goA.transform.position = new Vector3(2f, 0f, 0f);
+                goB.transform.position = new Vector3(-2f, 0f, 0f);
+
+                var director = directorGo.AddComponent<CombatDirector>();
+                director.SetConfig(new CombatDirectorConfig
+                {
+                    MaxTokenBudget = 2,
+                    DefaultLeaseSeconds = 1.0f,
+                    UnitCooldownSeconds = 0.5f,
+                    ObstacleLayerMask = 0
+                });
+                director.SetTarget(targetGo.transform);
+
+                var adapterA = goA.AddComponent<DirectedEnemyAdapter>();
+                adapterA.ConfigureRole(CombatRole.MeleeFodder);
+                adapterA.SetDirector(director);
+                director.Register(adapterA);
+
+                var adapterB = goB.AddComponent<DirectedEnemyAdapter>();
+                adapterB.ConfigureRole(CombatRole.MeleeFodder);
+                adapterB.SetDirector(director);
+                director.Register(adapterB);
+
+                director.TickDirector(0.0f, 0.1f);
+                Assert.AreEqual(2, director.UsedTokenBudget);
+                Assert.AreEqual(2, director.PeakUsedTokenBudget);
+                Assert.AreEqual(2, director.TotalTokensGranted);
+                Assert.AreEqual(2, director.DistinctAgentsGrantedCount);
+                Assert.AreEqual(0, director.TotalTokensRevoked);
+                Assert.AreEqual(0, director.TotalLeasesExpired);
+
+                director.ForceRevokeAgent(adapterA.AgentId, false);
+                Assert.AreEqual(1, director.TotalTokensRevoked);
+                Assert.IsFalse(adapterA.HasToken);
+
+                // Advance past lease expiry for adapterB.
+                director.TickDirector(1.05f, 0.1f);
+                Assert.GreaterOrEqual(director.TotalLeasesExpired, 1);
+                Assert.GreaterOrEqual(director.MaxObservedLeaseAgeSeconds, 1.0f);
+                Assert.AreEqual(2, director.PeakUsedTokenBudget);
+            }
+            finally
+            {
+                Object.DestroyImmediate(goA);
+                Object.DestroyImmediate(goB);
+                Object.DestroyImmediate(directorGo);
+                Object.DestroyImmediate(targetGo);
+            }
+        }
+
+        [Test]
+        public void TryFindFlankRecoverySlotProbesExpectedAnglesAndFallsBackToOuterRing()
+        {
+            Vector3 target = Vector3.zero;
+            Vector3 agent = new Vector3(4f, 0f, 0f); // baseAngle = 0 deg
+            var probed = new List<Vector3>();
+
+            // Case 1: +45 inner blocked, -45 inner valid -> returns -45 deg on inner ring.
+            bool foundInner = TacticalSlotPlanner.TryFindFlankRecoverySlot(
+                agent,
+                target,
+                2.0f,
+                4.0f,
+                candidate =>
+                {
+                    probed.Add(candidate);
+                    return candidate.z < 0f;
+                },
+                out Vector3 innerSlot);
+
+            Assert.IsTrue(foundInner);
+            Assert.AreEqual(2, probed.Count);
+            Assert.Greater(probed[0].z, 0f, "First probe must be +45 degrees.");
+            Assert.Less(innerSlot.z, 0f, "Second probe must be -45 degrees.");
+            Assert.AreEqual(2.0f, new Vector2(innerSlot.x, innerSlot.z).magnitude, 0.01f);
+
+            // Case 2: all 4 inner candidates blocked -> falls back to outer ring (+90 deg).
+            probed.Clear();
+            bool foundOuter = TacticalSlotPlanner.TryFindFlankRecoverySlot(
+                agent,
+                target,
+                2.0f,
+                4.0f,
+                candidate =>
+                {
+                    probed.Add(candidate);
+                    float r = new Vector2(candidate.x, candidate.z).magnitude;
+                    return r > 3.5f && Mathf.Abs(candidate.x) < 0.05f && candidate.z > 0f;
+                },
+                out Vector3 outerSlot);
+
+            Assert.IsTrue(foundOuter);
+            Assert.AreEqual(7, probed.Count, "Should probe 4 inner then +45, -45, +90 outer.");
+            Assert.AreEqual(4.0f, new Vector2(outerSlot.x, outerSlot.z).magnitude, 0.01f);
+
+            // Case 3: all 8 candidates blocked -> returns false.
+            probed.Clear();
+            bool foundNone = TacticalSlotPlanner.TryFindFlankRecoverySlot(
+                agent,
+                target,
+                2.0f,
+                4.0f,
+                candidate =>
+                {
+                    probed.Add(candidate);
+                    return false;
+                },
+                out _);
+
+            Assert.IsFalse(foundNone);
+            Assert.AreEqual(8, probed.Count);
+        }
     }
 }

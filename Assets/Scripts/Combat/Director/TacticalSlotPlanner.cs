@@ -207,6 +207,8 @@ namespace LightSouls.Combat.Director
             return assignedCount;
         }
 
+        public static readonly float[] FlankRecoveryAnglesDegrees = { 45f, -45f, 90f, -90f };
+
         public static bool TryResolveSafeSlot(
             Vector3 candidate,
             Vector3 targetPos,
@@ -232,10 +234,106 @@ namespace LightSouls.Combat.Director
             return !blocked;
         }
 
+        /// <summary>
+        /// Probes radial flank angles (+45, -45, +90, -90 deg) around targetPos at innerRadius,
+        /// falling back to outerRadius if all inner candidates are blocked or off-NavMesh.
+        /// </summary>
+        public static bool TryFindFlankRecoverySlot(
+            Vector3 agentPos,
+            Vector3 targetPos,
+            float innerRadius,
+            float outerRadius,
+            int obstacleMask,
+            out Vector3 safeSlot,
+            float sampleRadius = 1.5f)
+        {
+            float baseAngle = FlatAngle(targetPos, agentPos);
+            float inner = Math.Max(0.25f, innerRadius);
+            for (int i = 0; i < FlankRecoveryAnglesDegrees.Length; i++)
+            {
+                Vector3 candidate = PointOnRing(targetPos, inner, baseAngle + FlankRecoveryAnglesDegrees[i] * Mathf.Deg2Rad);
+                if (TryResolveSafeSlot(candidate, targetPos, obstacleMask, out safeSlot, sampleRadius))
+                {
+                    return true;
+                }
+            }
+
+            float outer = Math.Max(0.25f, outerRadius);
+            if (outer > inner + 0.01f)
+            {
+                for (int i = 0; i < FlankRecoveryAnglesDegrees.Length; i++)
+                {
+                    Vector3 candidate = PointOnRing(targetPos, outer, baseAngle + FlankRecoveryAnglesDegrees[i] * Mathf.Deg2Rad);
+                    if (TryResolveSafeSlot(candidate, targetPos, obstacleMask, out safeSlot, sampleRadius))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            safeSlot = targetPos;
+            return false;
+        }
+
+        /// <summary>
+        /// Pure angle-fallback variant of <see cref="TryFindFlankRecoverySlot"/> for NavMesh-free unit tests.
+        /// </summary>
+        public static bool TryFindFlankRecoverySlot(
+            Vector3 agentPos,
+            Vector3 targetPos,
+            float innerRadius,
+            float outerRadius,
+            Func<Vector3, bool> isSlotValid,
+            out Vector3 safeSlot)
+        {
+            if (isSlotValid == null)
+            {
+                safeSlot = targetPos;
+                return false;
+            }
+
+            float baseAngle = FlatAngle(targetPos, agentPos);
+            float inner = Math.Max(0.25f, innerRadius);
+            for (int i = 0; i < FlankRecoveryAnglesDegrees.Length; i++)
+            {
+                Vector3 candidate = PointOnRing(targetPos, inner, baseAngle + FlankRecoveryAnglesDegrees[i] * Mathf.Deg2Rad);
+                if (isSlotValid(candidate))
+                {
+                    safeSlot = candidate;
+                    return true;
+                }
+            }
+
+            float outer = Math.Max(0.25f, outerRadius);
+            if (outer > inner + 0.01f)
+            {
+                for (int i = 0; i < FlankRecoveryAnglesDegrees.Length; i++)
+                {
+                    Vector3 candidate = PointOnRing(targetPos, outer, baseAngle + FlankRecoveryAnglesDegrees[i] * Mathf.Deg2Rad);
+                    if (isSlotValid(candidate))
+                    {
+                        safeSlot = candidate;
+                        return true;
+                    }
+                }
+            }
+
+            safeSlot = targetPos;
+            return false;
+        }
+
         public static float AbsAngleDelta(float a, float b)
         {
             float delta = Mathf.Abs(Mathf.DeltaAngle(a * Mathf.Rad2Deg, b * Mathf.Rad2Deg));
             return delta * Mathf.Deg2Rad;
+        }
+
+        private static Vector3 PointOnRing(Vector3 center, float radius, float angleRadians)
+        {
+            return new Vector3(
+                center.x + Mathf.Cos(angleRadians) * radius,
+                center.y,
+                center.z + Mathf.Sin(angleRadians) * radius);
         }
 
         private static float FlatAngle(Vector3 origin, Vector3 point)
