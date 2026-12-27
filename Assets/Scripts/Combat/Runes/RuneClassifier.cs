@@ -85,6 +85,96 @@ namespace LightSouls.Combat.Runes
             int mask=0;foreach(var skill in kit)mask|=1<<(int)skill.Glyph;return mask;
         }
 
+        public static bool TryNormalize(float[] embedding, out float[] normalized)
+        {
+            normalized = null;
+            if (embedding == null || embedding.Length != Dimension)
+            {
+                return false;
+            }
+
+            double sum = 0.0;
+            for (int i = 0; i < Dimension; i++)
+            {
+                float x = embedding[i];
+                if (float.IsNaN(x) || float.IsInfinity(x))
+                {
+                    return false;
+                }
+                sum += (double)x * x;
+            }
+
+            if (sum <= PersonalSigilEnrollment.NormEpsilonSq)
+            {
+                return false;
+            }
+
+            double inv = 1.0 / Math.Sqrt(sum);
+            normalized = new float[Dimension];
+            for (int i = 0; i < Dimension; i++)
+            {
+                normalized[i] = (float)(embedding[i] * inv);
+            }
+            return true;
+        }
+
+        public static float CosineNormalized(float[] a, float[] b)
+        {
+            if (a == null || b == null || a.Length != Dimension || b.Length != Dimension)
+            {
+                return -2f;
+            }
+
+            double dot = 0.0;
+            for (int i = 0; i < Dimension; i++)
+            {
+                dot += (double)a[i] * b[i];
+            }
+
+            return Mathf.Clamp((float)dot, -1f, 1f);
+        }
+
+        public float MaxSimilarity(float[] normalizedEmbedding, out RuneGlyph closestGlyph)
+        {
+            closestGlyph = default;
+            if (!TryNormalize(normalizedEmbedding, out float[] unit))
+            {
+                return -2f;
+            }
+
+            float best = -2f;
+            int bestIndex = -1;
+            for (int glyph = 0; glyph < RuneGlyphs.Count; glyph++)
+            {
+                float high = -2f;
+                for (int refIndex = 0; refIndex < PerGlyph; refIndex++)
+                {
+                    int start = (glyph * PerGlyph + refIndex) * Dimension;
+                    double dot = 0.0;
+                    for (int d = 0; d < Dimension; d++)
+                    {
+                        dot += (double)unit[d] * vectors[start + d];
+                    }
+                    float sim = Mathf.Clamp((float)dot, -1f, 1f);
+                    if (sim > high)
+                    {
+                        high = sim;
+                    }
+                }
+                if (high > best)
+                {
+                    best = high;
+                    bestIndex = glyph;
+                }
+            }
+
+            if (bestIndex >= 0)
+            {
+                closestGlyph = (RuneGlyph)bestIndex;
+            }
+            return best;
+        }
+
         public RuneMatch Match(float[] embedding,int allowedMask,float threshold,float margin,float milliseconds=0)
         {
             if(embedding==null||embedding.Length!=Dimension)return new RuneMatch(RuneRecognitionStatus.Unavailable);
@@ -249,6 +339,111 @@ namespace LightSouls.Combat.Runes
                 busy=false;
                 if(disposeRequested){worker?.Dispose();worker=null;}
             }
+        }
+
+        public bool TryExtractEmbeddingSync(IReadOnlyList<Vector2> points, out float[] normalizedEmbedding, out float milliseconds)
+        {
+            normalizedEmbedding = null;
+            milliseconds = 0f;
+            if (busy || disposeRequested || worker == null) return false;
+            if (!raster.TryRender(points, out var input)) return false;
+            var watch = Stopwatch.StartNew();
+            float[] raw = EncodeSync(input);
+            milliseconds = (float)watch.Elapsed.TotalMilliseconds;
+            return RuneReferenceBank.TryNormalize(raw, out normalizedEmbedding);
+        }
+
+        public async Awaitable<(bool ok, float[] embedding, float milliseconds)> TryExtractEmbeddingAsync(IReadOnlyList<Vector2> points)
+        {
+            if (busy || disposeRequested || worker == null) return (false, null, 0f);
+            if (!raster.TryRender(points, out var normalizedInput)) return (false, null, 0f);
+            busy = true;
+            var watch = Stopwatch.StartNew();
+            try
+            {
+                try
+                {
+                    float[] raw = await EncodeAsync(normalizedInput);
+                    bool ok = RuneReferenceBank.TryNormalize(raw, out float[] unit);
+                    return (ok, unit, (float)watch.Elapsed.TotalMilliseconds);
+                }
+                catch (Exception ex) when (Backend == RuneBackend.Gpu && !disposeRequested)
+                {
+                    UnityEngine.Debug.LogWarning("Rune GPU backend unavailable; switching to CPU: " + ex.Message);
+                    worker.Dispose();
+                    Backend = RuneBackend.Cpu;
+                    worker = new Worker(model, BackendType.CPU);
+                    float[] raw = await EncodeAsync(normalizedInput);
+                    bool ok = RuneReferenceBank.TryNormalize(raw, out float[] unit);
+                    return (ok, unit, (float)watch.Elapsed.TotalMilliseconds);
+                }
+            }
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogWarning("Rune embedding extraction failed: " + ex.Message);
+                return (false, null, (float)watch.Elapsed.TotalMilliseconds);
+            }
+            finally
+            {
+                busy = false;
+                if (disposeRequested) { worker?.Dispose(); worker = null; }
+            }
+        }
+
+        public PersonalSigilMatchResult MatchOrPersonalSigil(
+            float[] normalizedEmbedding,
+            int allowedMask,
+            float threshold,
+            float margin,
+            PersonalSigilRecord personalSigil,
+            float personalThreshold = PersonalSigilEnrollment.RuntimeMatchThreshold,
+            float milliseconds = 0f)
+        {
+            RuneMatch canonical = References.Match(normalizedEmbedding, allowedMask, threshold, margin, milliseconds);
+            if (canonical.Accepted ||
+                canonical.Status == RuneRecognitionStatus.Unsupported ||
+                canonical.Status == RuneRecognitionStatus.Unavailable)
+            {
+                return new PersonalSigilMatchResult(canonical, false, 0f, null);
+            }
+
+            if (personalSigil != null && personalSigil.IsValid &&
+                RuneReferenceBank.TryNormalize(normalizedEmbedding, out float[] unit))
+            {
+                float personalScore = RuneReferenceBank.CosineNormalized(unit, personalSigil.centroid);
+                if (personalScore >= personalThreshold)
+                {
+                    return new PersonalSigilMatchResult(canonical, true, personalScore, personalSigil);
+                }
+                return new PersonalSigilMatchResult(canonical, false, personalScore, null);
+            }
+
+            return new PersonalSigilMatchResult(canonical, false, 0f, null);
+        }
+
+        public PersonalSigilMatchResult RecognizeSyncWithPersonalSigil(
+            IReadOnlyList<Vector2> points,
+            int allowedMask,
+            float threshold,
+            float margin,
+            PersonalSigilRecord personalSigil,
+            float personalThreshold = PersonalSigilEnrollment.RuntimeMatchThreshold)
+        {
+            if (busy || disposeRequested || worker == null)
+                return new PersonalSigilMatchResult(new RuneMatch(RuneRecognitionStatus.Busy), false, 0f, null);
+            if (!TryExtractEmbeddingSync(points, out float[] unit, out float ms))
+                return new PersonalSigilMatchResult(new RuneMatch(RuneRecognitionStatus.TooShort), false, 0f, null);
+            return MatchOrPersonalSigil(unit, allowedMask, threshold, margin, personalSigil, personalThreshold, ms);
+        }
+
+        private async Awaitable<float[]> EncodeAsync(float[] normalizedInput)
+        {
+            using var input = new Tensor<float>(new TensorShape(1, 3, 224, 224), normalizedInput);
+            worker.Schedule(input);
+            var output = worker.PeekOutput() as Tensor<float>;
+            if (output == null) throw new InvalidDataException("Rune model returned no embedding");
+            using var cpu = await output.ReadbackAndCloneAsync();
+            return cpu.DownloadToArray();
         }
 
         private async Awaitable<RuneMatch> EncodeAndMatch(float[] normalizedInput,int mask,float threshold,float margin,Stopwatch watch)
