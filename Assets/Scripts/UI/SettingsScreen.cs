@@ -1,5 +1,6 @@
 using System;
 using LightSouls.Common;
+using LightSouls.Common.Localization;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.UI;
@@ -20,6 +21,10 @@ namespace LightSouls.UI
         [SerializeField] private Toggle highFrameRateToggle;
         [SerializeField] private Toggle vibrationToggle;
         [SerializeField] private Button doneButton;
+
+        [Header("Ngôn ngữ (Tùy chọn)")]
+        [SerializeField] private Button languageToggleButton;
+        [SerializeField] private Text languageLabel;
 
         private static int closedOnFrame = -1;
         private Selectable selectOnClose;
@@ -45,6 +50,12 @@ namespace LightSouls.UI
             highFrameRateToggle.onValueChanged.AddListener(OnHighFrameRateChanged);
             vibrationToggle.onValueChanged.AddListener(GameSettings.SetVibrationEnabled);
             doneButton.onClick.AddListener(Close);
+            if (languageToggleButton != null)
+            {
+                languageToggleButton.onClick.AddListener(OnLanguageToggleClicked);
+            }
+            LocalizationService.LanguageChanged += OnLanguageChanged;
+            RefreshLanguageLabel();
         }
 
         private void OnEnable()
@@ -66,6 +77,7 @@ namespace LightSouls.UI
 
         private void OnDestroy()
         {
+            LocalizationService.LanguageChanged -= OnLanguageChanged;
             if (panel.activeSelf)
             {
                 IsOpen = false;
@@ -86,6 +98,7 @@ namespace LightSouls.UI
             sfxVolumeSlider.SetValueWithoutNotify(GameSettings.SfxVolume);
             highFrameRateToggle.SetIsOnWithoutNotify(GameSettings.TargetFrameRate >= GameSettings.HighFrameRate);
             vibrationToggle.SetIsOnWithoutNotify(GameSettings.VibrationEnabled);
+            RefreshLanguageLabel();
 
             IsOpen = true;
             panel.SetActive(true);
@@ -111,5 +124,24 @@ namespace LightSouls.UI
 
         private static void OnHighFrameRateChanged(bool isOn) =>
             GameSettings.SetTargetFrameRate(isOn ? GameSettings.HighFrameRate : GameSettings.LowFrameRate);
+
+        private void OnLanguageToggleClicked()
+        {
+            LocalizationService.ToggleLanguage();
+            RefreshLanguageLabel();
+        }
+
+        private void OnLanguageChanged(AppLanguage language)
+        {
+            RefreshLanguageLabel();
+        }
+
+        private void RefreshLanguageLabel()
+        {
+            if (languageLabel != null)
+            {
+                languageLabel.text = LocalizationService.CurrentLanguage.DisplayName();
+            }
+        }
     }
 }

@@ -20,6 +20,7 @@ namespace LightSouls.Art
             public Color[] Colors;
         }
         private static readonly Dictionary<Material, Material> FadeMaterials = new Dictionary<Material, Material>();
+        private static int _liveInstances;
         private readonly List<Visual> visuals = new List<Visual>();
         private MaterialPropertyBlock block;
         private bool initialized, transparent;
@@ -35,6 +36,7 @@ namespace LightSouls.Art
         {
             if (initialized) return;
             initialized = true;
+            _liveInstances++;
             block = new MaterialPropertyBlock();
             if (upperRenderers == null) return;
             foreach (var renderer in upperRenderers)
@@ -105,6 +107,15 @@ namespace LightSouls.Art
 
         private void OnDisable() { Restore(); Occluded = false; Opacity = 1f; }
 
+        private void OnDestroy()
+        {
+            Restore();
+            if (!initialized) return;
+            initialized = false;
+            _liveInstances = Mathf.Max(0, _liveInstances - 1);
+            if (_liveInstances == 0) ResetCache();
+        }
+
         private static Material GetFadeMaterial(Material source)
         {
             if (source == null || !source.HasProperty("_Surface")) return source;
@@ -132,8 +143,14 @@ namespace LightSouls.Art
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetCache()
         {
-            foreach (var material in FadeMaterials.Values) if (material != null) Destroy(material);
+            foreach (var material in FadeMaterials.Values)
+            {
+                if (material == null) continue;
+                if (Application.isPlaying) Destroy(material);
+                else DestroyImmediate(material);
+            }
             FadeMaterials.Clear();
+            _liveInstances = 0;
         }
     }
 }

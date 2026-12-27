@@ -14,6 +14,8 @@ namespace LightSouls.MapGeneration.Hazards
         [Tooltip("Hệ số làm chậm (ví dụ 0.5 là còn một nửa tốc độ).")]
         [SerializeField, Range(0.05f, 0.95f)] private float speedMultiplier = 0.5f;
 
+        protected override TerrainReactionKind ReactionKind => TerrainReactionKind.Water;
+
         private readonly HashSet<ISpeedModifiable> activeSlowed = new HashSet<ISpeedModifiable>();
 
         public float SpeedMultiplier

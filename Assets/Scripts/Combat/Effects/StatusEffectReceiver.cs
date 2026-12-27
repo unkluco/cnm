@@ -37,13 +37,16 @@ namespace LightSouls.Combat.Effects
         private float stunUntil;
         private ParticleSystem stunAura;
 
+        private float frozenUntil;
+
         public bool IsBurning => Time.time < burnUntil;
         public bool IsSlowed => Time.time < slowUntil;
         public bool IsStunned => Time.time < stunUntil;
-        public bool HasNegativeEffects=>IsBurning||IsSlowed||IsStunned;
+        public bool IsFrozen => Time.time < frozenUntil;
+        public bool HasNegativeEffects=>IsBurning||IsSlowed||IsStunned||IsFrozen;
         public void Cleanse()
         {
-            burnUntil=slowUntil=stunUntil=0f;burnDps=0f;slowMultiplier=1f;
+            burnUntil=slowUntil=stunUntil=frozenUntil=0f;burnDps=0f;slowMultiplier=1f;
             DestroyAura(ref burnAura);DestroyAura(ref slowAura);DestroyAura(ref stunAura);
             if(speedModifiable!=null)speedModifiable.RemoveSpeedMultiplier(this);
         }
@@ -61,9 +64,14 @@ namespace LightSouls.Combat.Effects
 
         private void Awake()
         {
-            damageable = GetComponent<IDamageable>();
-            speedModifiable = GetComponent<ISpeedModifiable>();
-            stunnable = GetComponent<IStunnable>();
+            EnsureReferences();
+        }
+
+        private void EnsureReferences()
+        {
+            if (damageable == null) damageable = GetComponent<IDamageable>();
+            if (speedModifiable == null) speedModifiable = GetComponent<ISpeedModifiable>();
+            if (stunnable == null) stunnable = GetComponent<IStunnable>();
         }
 
         public void ApplyBurn(float damagePerSecond, float duration, GameObject source)
@@ -102,6 +110,46 @@ namespace LightSouls.Combat.Effects
             {
                 slowAura = VfxFactory.FrostAura(transform, SlowColor);
             }
+        }
+
+        public void ApplyFreeze(float duration)
+        {
+            if (IsDead() || duration <= 0f)
+            {
+                return;
+            }
+
+            frozenUntil = Mathf.Max(frozenUntil, Time.time + duration);
+            if (slowAura == null)
+            {
+                slowAura = VfxFactory.FrostAura(transform, SlowColor);
+            }
+
+            if (GetComponent<BossEnemy>() != null)
+            {
+                ApplySlow(0.82f, Mathf.Min(1.3f, duration));
+            }
+            else if (TryStun(duration))
+            {
+                ApplySlow(0.03f, Mathf.Min(duration, 1.85f));
+            }
+        }
+
+        public bool ConsumeFreeze()
+        {
+            if (!IsFrozen)
+            {
+                return false;
+            }
+
+            frozenUntil = 0f;
+            slowUntil = 0f;
+            slowMultiplier = 1f;
+            stunUntil = 0f;
+            if (speedModifiable != null) speedModifiable.RemoveSpeedMultiplier(this);
+            DestroyAura(ref slowAura);
+            DestroyAura(ref stunAura);
+            return true;
         }
 
         public void ApplyStun(float duration)=>TryStun(duration);
@@ -156,8 +204,14 @@ namespace LightSouls.Combat.Effects
             if (slowUntil>0f && now >= slowUntil)
             {
                 if (speedModifiable != null) speedModifiable.RemoveSpeedMultiplier(this);
-                DestroyAura(ref slowAura);
                 slowUntil=0f;slowMultiplier=1f;
+                if (!IsFrozen) DestroyAura(ref slowAura);
+            }
+
+            if (frozenUntil > 0f && now >= frozenUntil)
+            {
+                frozenUntil = 0f;
+                if (!IsSlowed) DestroyAura(ref slowAura);
             }
 
             if (stunAura != null && now >= stunUntil)
@@ -168,12 +222,13 @@ namespace LightSouls.Combat.Effects
 
         private bool IsDead()
         {
+            EnsureReferences();
             return damageable == null || damageable.IsDead;
         }
 
         private void ClearAll()
         {
-            burnUntil = slowUntil = stunUntil = 0f;
+            burnUntil = slowUntil = stunUntil = frozenUntil = 0f;
             DestroyAura(ref burnAura);
             DestroyAura(ref slowAura);
             DestroyAura(ref stunAura);
@@ -185,7 +240,14 @@ namespace LightSouls.Combat.Effects
         {
             if (aura != null)
             {
-                Destroy(aura.gameObject);
+                if (Application.isPlaying)
+                {
+                    Destroy(aura.gameObject);
+                }
+                else
+                {
+                    DestroyImmediate(aura.gameObject);
+                }
             }
 
             aura = null;

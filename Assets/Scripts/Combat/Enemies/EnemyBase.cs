@@ -47,6 +47,48 @@ namespace LightSouls.Combat.Enemies
         protected HealthComponent _health;
         protected Transform _playerTransform;
         protected PlayerController _playerController;
+        protected LightSouls.Combat.Director.DirectedEnemyAdapter _directorAdapter;
+        private float _nextDirectedRepathAt;
+        private float _nextPlayerSearchTime;
+        private Vector3 _lastDirectedDest;
+        private bool _hasDirectedDest;
+
+        private static readonly System.Collections.Generic.List<EnemyBase> ActiveEnemies = new System.Collections.Generic.List<EnemyBase>(32);
+        protected static System.Collections.Generic.IReadOnlyList<EnemyBase> ActiveEnemyList => ActiveEnemies;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticEnemies() => ActiveEnemies.Clear();
+
+        protected static void PruneNullEnemyAt(int index)
+        {
+            if (index >= 0 && index < ActiveEnemies.Count && ActiveEnemies[index] == null)
+            {
+                ActiveEnemies.RemoveAt(index);
+            }
+        }
+
+        protected virtual void OnEnable()
+        {
+            if (!ActiveEnemies.Contains(this)) ActiveEnemies.Add(this);
+        }
+
+        protected virtual void OnDisable()
+        {
+            // Keep enemies whose MonoBehaviour is disabled on an active GameObject discoverable (matching FindObjectsByType semantics).
+            if (!gameObject.activeInHierarchy)
+            {
+                ActiveEnemies.Remove(this);
+            }
+        }
+
+        protected bool HasActiveDirector
+        {
+            get
+            {
+                if (_directorAdapter == null) TryGetComponent(out _directorAdapter);
+                return _directorAdapter != null && _directorAdapter.IsDirected;
+            }
+        }
 
         protected float _lastAttackTime = -999f;
         protected bool _isDead = false;
@@ -126,9 +168,11 @@ namespace LightSouls.Combat.Enemies
 
         protected virtual void Awake()
         {
+            if (!ActiveEnemies.Contains(this)) ActiveEnemies.Add(this);
             _agent = GetComponent<NavMeshAgent>();
             _collider = GetComponent<CapsuleCollider>();
             _health = GetComponent<HealthComponent>();
+            TryGetComponent(out _directorAdapter);
 
             // Quy chuẩn: Tag "Enemy", Layer 7 ("Enemy")
             gameObject.tag = "Enemy";
@@ -185,6 +229,7 @@ namespace LightSouls.Combat.Enemies
 
         protected virtual void OnDestroy()
         {
+            ActiveEnemies.Remove(this);
             if (_health != null)
             {
                 _health.Died -= HandleDied;
@@ -209,11 +254,37 @@ namespace LightSouls.Combat.Enemies
             if(IsDead||duration<=0f||Time.time<_controlReadyAt||IsCharmed)return false;
             applied=Mathf.Min(duration,this is BossEnemy ? .32f : 1.85f);
             _stunnedUntil=Time.time+applied;_controlReadyAt=_stunnedUntil+(this is BossEnemy?5f:1.35f);
+            if (HasActiveDirector)
+            {
+                _directorAdapter.Director.ForceRevokeAgent(_directorAdapter.AgentId, false);
+            }
             CancelPendingAttack();
             return true;
         }
 
         protected virtual void CancelPendingAttack(){_isAttackingLimbAnim=false;}
+
+        protected void NotifyDirectorAttackCompleted()
+        {
+            if (HasActiveDirector)
+            {
+                _directorAdapter.NotifyAttackCompleted();
+            }
+        }
+
+        protected void MoveToDirectedDestination(Vector3 destination, float repathInterval = 0.25f)
+        {
+            if (_agent == null || !_agent.isOnNavMesh) return;
+            _agent.isStopped = false;
+            float sqrDelta = (destination - _lastDirectedDest).sqrMagnitude;
+            if (!_hasDirectedDest || sqrDelta > 0.35f * 0.35f || Time.time >= _nextDirectedRepathAt)
+            {
+                _agent.SetDestination(destination);
+                _lastDirectedDest = destination;
+                _hasDirectedDest = true;
+                _nextDirectedRepathAt = Time.time + Mathf.Max(0.05f, repathInterval);
+            }
+        }
 
         public bool TryCharm(GameObject owner,float duration,float healthThreshold)
         {
@@ -221,13 +292,19 @@ namespace LightSouls.Combat.Enemies
                 CurrentHealth>MaxHealth*healthThreshold) return false;
             if(this is SpecialEnemy special && (special.Kind==SpecialEnemyKind.StoneGolem||special.Kind==SpecialEnemyKind.ShieldGuard||special.Kind==SpecialEnemyKind.BombWisp))return false;
             bool otherHostile=false;
-            foreach(var enemy in FindObjectsByType<EnemyBase>(FindObjectsSortMode.None))
+            for(int i=ActiveEnemies.Count-1;i>=0;i--)
             {
-                if(enemy==this||enemy.IsDead)continue;
+                var enemy=ActiveEnemies[i];
+                if(enemy==null){ActiveEnemies.RemoveAt(i);continue;}
+                if(enemy==this||!enemy.gameObject.activeInHierarchy||enemy.IsDead)continue;
                 if(enemy.IsCharmed && enemy.charmOwner==owner)return false;
                 if(!enemy.IsCharmed && Vector3.Distance(enemy.transform.position,transform.position)<24f)otherHostile=true;
             }
             if(!otherHostile)return false;
+            if (HasActiveDirector)
+            {
+                _directorAdapter.Director.ForceRevokeAgent(_directorAdapter.AgentId, false);
+            }
             CancelPendingAttack();_stunnedUntil=0;
             GetComponent<StatusEffectReceiver>()?.Cleanse();
             charmOwner=owner;charmUntil=Time.time+Mathf.Clamp(duration,2f,8f); charmAttackAt=Time.time+.5f;nextCharmSearch=0;charmTarget=null;charmSwingUntil=0;
@@ -252,9 +329,11 @@ namespace LightSouls.Combat.Enemies
             if(Time.time>=nextCharmSearch||charmTarget==null||charmTarget.IsDead||charmTarget.IsCharmed)
             {
                 nextCharmSearch=Time.time+.35f;charmTarget=null;float best=24f*24f;
-                foreach(var enemy in FindObjectsByType<EnemyBase>(FindObjectsSortMode.None))
+                for(int i=ActiveEnemies.Count-1;i>=0;i--)
                 {
-                    if(enemy==this||enemy.IsDead||enemy.IsCharmed)continue;
+                    var enemy=ActiveEnemies[i];
+                    if(enemy==null){ActiveEnemies.RemoveAt(i);continue;}
+                    if(enemy==this||!enemy.gameObject.activeInHierarchy||enemy.IsDead||enemy.IsCharmed)continue;
                     float sq=(enemy.transform.position-transform.position).sqrMagnitude;if(sq>=best)continue;
                     charmTarget=enemy;best=sq;
                 }
@@ -302,10 +381,14 @@ namespace LightSouls.Combat.Enemies
                 return;
             }
 
-            // Nếu chưa tìm thấy hoặc Player đã chết thì quét lại
+            // Nếu chưa tìm thấy hoặc Player đã chết thì quét lại (throttle 0.5s tránh FindWithTag mỗi frame)
             if (_playerTransform == null || (_playerController != null && _playerController.IsDead))
             {
-                FindPlayer();
+                if (Time.time >= _nextPlayerSearchTime)
+                {
+                    _nextPlayerSearchTime = Time.time + 0.5f;
+                    FindPlayer();
+                }
                 if (_playerTransform == null)
                 {
                     if (_agent != null && _agent.isOnNavMesh) _agent.isStopped = true;
@@ -496,6 +579,11 @@ namespace LightSouls.Combat.Enemies
         {
             if (_isDead) return;
             _isDead = true;
+            ActiveEnemies.Remove(this);
+            if (HasActiveDirector)
+            {
+                _directorAdapter.Director.ForceRevokeAgent(_directorAdapter.AgentId, false);
+            }
             EndCharm(); CancelPendingAttack();
 
             // Dừng agent ngay lập tức

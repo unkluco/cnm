@@ -21,6 +21,7 @@ namespace LightSouls.Game
 
         private void Start()
         {
+            LiveFeatureHub.EnsureInstance();
             if (RunState.DungeonGenerationFailed)
             {
                 RunState.DungeonGenerationFailed = false;

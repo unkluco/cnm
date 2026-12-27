@@ -45,23 +45,26 @@ namespace LightSouls.MapGeneration.Hazards
         [SerializeField] private GameObject explosionEffectPrefab;
 
         private float currentHealth;
+        private bool initialized;
         private BarrelState currentState = BarrelState.Idle;
         private bool hasExploded = false;
+        private float pendingDamageMultiplier = 1f;
+        private float pendingRadiusMultiplier = 1f;
         private readonly Collider[] hitColliders = new Collider[32];
 
-        public float CurrentHealth => currentHealth;
+        public float CurrentHealth => initialized ? currentHealth : maxHealth;
         public float MaxHealth => maxHealth;
-        public bool IsDead => currentHealth <= 0f || hasExploded;
+        public bool IsDead => hasExploded || (initialized && currentHealth <= 0f);
         public BarrelState State => currentState;
+        public float LastExplosionDamage { get; private set; }
+        public float LastExplosionRadius { get; private set; }
 
         public event Action<IDamageable> Died;
         public event Action<ExplosiveBarrelHazard> OnExploded;
 
         private void Awake()
         {
-            currentHealth = maxHealth;
-            currentState = BarrelState.Idle;
-            hasExploded = false;
+            EnsureInitialized();
 
             if (barrelRenderer != null)
             {
@@ -69,8 +72,18 @@ namespace LightSouls.MapGeneration.Hazards
             }
         }
 
+        private void EnsureInitialized()
+        {
+            if (initialized) return;
+            initialized = true;
+            currentHealth = maxHealth;
+            currentState = BarrelState.Idle;
+            hasExploded = false;
+        }
+
         public void TakeDamage(DamageInfo info)
         {
+            EnsureInitialized();
             if (IsDead || currentState != BarrelState.Idle)
             {
                 return;
@@ -125,6 +138,32 @@ namespace LightSouls.MapGeneration.Hazards
             Explode();
         }
 
+        public TacticalBarrelDisplacer GetOrAddDisplacer()
+        {
+            TacticalBarrelDisplacer displacer = GetComponent<TacticalBarrelDisplacer>();
+            if (displacer == null)
+            {
+                displacer = gameObject.AddComponent<TacticalBarrelDisplacer>();
+            }
+            return displacer;
+        }
+
+        public bool TryDisplace(Vector3 flatDirection, float distance, float speed = 15f, GameObject instigator = null)
+        {
+            EnsureInitialized();
+            if (IsDead) return false;
+            return GetOrAddDisplacer().TryBeginSlide(flatDirection, distance, speed, instigator);
+        }
+
+        public void DetonateFromTacticalImpact(GameObject instigator, float damageMultiplier = 1.45f, float radiusMultiplier = 1.25f)
+        {
+            EnsureInitialized();
+            if (hasExploded) return;
+            pendingDamageMultiplier = Mathf.Clamp(damageMultiplier, 1f, 2.5f);
+            pendingRadiusMultiplier = Mathf.Clamp(radiusMultiplier, 1f, 2.0f);
+            Explode();
+        }
+
         public void Explode()
         {
             if (hasExploded)
@@ -136,6 +175,13 @@ namespace LightSouls.MapGeneration.Hazards
             currentState = BarrelState.Exploding;
             Died?.Invoke(this);
 
+            float effectiveRadius = explosionRadius * pendingRadiusMultiplier;
+            float effectiveDamage = explosionDamage * pendingDamageMultiplier;
+            LastExplosionRadius = effectiveRadius;
+            LastExplosionDamage = effectiveDamage;
+            pendingDamageMultiplier = 1f;
+            pendingRadiusMultiplier = 1f;
+
             Vector3 explosionCenter = transform.position;
 
             // Spawn visual effect nếu có
@@ -145,7 +191,7 @@ namespace LightSouls.MapGeneration.Hazards
             }
 
             // Quét các đối tượng trong bán kính nổ
-            int hitCount = Physics.OverlapSphereNonAlloc(explosionCenter, explosionRadius, hitColliders);
+            int hitCount = Physics.OverlapSphereNonAlloc(explosionCenter, effectiveRadius, hitColliders);
             var damagedEntities = new HashSet<IDamageable>();
             var barrelsToChain = new List<ExplosiveBarrelHazard>();
 
@@ -158,12 +204,13 @@ namespace LightSouls.MapGeneration.Hazards
                 }
 
                 // 1. Gây sát thương IDamageable (cả Player lẫn Enemy)
-                IDamageable damageable = col.GetComponent<IDamageable>() ?? col.GetComponentInParent<IDamageable>();
+                IDamageable damageable = col.GetComponent<IDamageable>();
+                if (damageable == null) damageable = col.GetComponentInParent<IDamageable>();
                 if (damageable != null && !damageable.IsDead && damagedEntities.Add(damageable))
                 {
                     float distance = Vector3.Distance(explosionCenter, col.bounds.center);
-                    float damageMultiplier = Mathf.Clamp01(1f - (distance / explosionRadius));
-                    float finalDamage = Mathf.Max(5f, explosionDamage * damageMultiplier);
+                    float damageMultiplier = Mathf.Clamp01(1f - (distance / effectiveRadius));
+                    float finalDamage = Mathf.Max(5f, effectiveDamage * damageMultiplier);
                     finalDamage *= HazardResistance.GetMultiplier(col, HazardKind.Explosion);
 
                     if (finalDamage > 0f)
@@ -176,11 +223,12 @@ namespace LightSouls.MapGeneration.Hazards
                 Rigidbody rb = col.attachedRigidbody;
                 if (rb != null && !rb.isKinematic)
                 {
-                    rb.AddExplosionForce(explosionForce, explosionCenter, explosionRadius, 0.5f, ForceMode.Impulse);
+                    rb.AddExplosionForce(explosionForce, explosionCenter, effectiveRadius, 0.5f, ForceMode.Impulse);
                 }
 
                 // 3. Phản ứng dây chuyền với thùng nổ khác lân cận
-                ExplosiveBarrelHazard otherBarrel = col.GetComponent<ExplosiveBarrelHazard>() ?? col.GetComponentInParent<ExplosiveBarrelHazard>();
+                ExplosiveBarrelHazard otherBarrel = col.GetComponent<ExplosiveBarrelHazard>();
+                if (otherBarrel == null) otherBarrel = col.GetComponentInParent<ExplosiveBarrelHazard>();
                 if (otherBarrel != null && !otherBarrel.hasExploded && otherBarrel != this)
                 {
                     barrelsToChain.Add(otherBarrel);

@@ -64,6 +64,60 @@ namespace LightSouls.Account.Tests
                 TotalCalls++;
                 return Task.FromResult(ApiResult<PlayerSaveDto>.Fail(401, "UNEXPECTED", "Unexpected"));
             }
+
+            public Task<ApiResult<DailySubmitResponseDto>> SubmitDailyReplayAsync(string accessToken, string rawReplayJson)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<DailySubmitResponseDto>.Ok(200, new DailySubmitResponseDto()));
+            }
+
+            public Task<ApiResult<DailyLeaderboardResponseDto>> GetDailyLeaderboardAsync(string utcDay = null, int limit = 20)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<DailyLeaderboardResponseDto>.Ok(200, new DailyLeaderboardResponseDto { utcDay = utcDay ?? string.Empty }));
+            }
+
+            public Task<ApiResult<PlayerProgressionDto>> GetProgressionAsync(string accessToken)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
+            }
+
+            public Task<ApiResult<PlayerProgressionDto>> UpdateProgressionAsync(string accessToken, UpdatePlayerProgressionRequestDto progression)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto()));
+            }
+
+            public Task<ApiResult<TelemetryBatchResponseDto>> PostTelemetryBatchAsync(string accessToken, TelemetryBatchRequestDto batch)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<TelemetryBatchResponseDto>.Ok(200, new TelemetryBatchResponseDto()));
+            }
+
+            public Task<ApiResult<DailyGhostUploadResponseDto>> UploadDailyGhostAsync(string accessToken, int seed, DailyGhostUploadRequestDto request)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<DailyGhostUploadResponseDto>.Ok(200, new DailyGhostUploadResponseDto { accepted = true, seed = seed }));
+            }
+
+            public Task<ApiResult<DailyGhostListResponseDto>> GetDailyGhostsAsync(int seed, int limit = 5)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<DailyGhostListResponseDto>.Ok(200, new DailyGhostListResponseDto { seed = seed }));
+            }
+
+            public Task<ApiResult<GravestoneUploadResponseDto>> UploadGravestoneAsync(string accessToken, string dungeonId, GravestoneUploadRequestDto request)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<GravestoneUploadResponseDto>.Ok(200, new GravestoneUploadResponseDto { accepted = true }));
+            }
+
+            public Task<ApiResult<GravestoneListResponseDto>> GetDungeonGravestonesAsync(string dungeonId, int limit = 3)
+            {
+                TotalCalls++;
+                return Task.FromResult(ApiResult<GravestoneListResponseDto>.Ok(200, new GravestoneListResponseDto { dungeonId = dungeonId ?? string.Empty }));
+            }
         }
 
         [SetUp]

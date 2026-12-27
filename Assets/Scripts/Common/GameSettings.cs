@@ -18,6 +18,7 @@ namespace LightSouls.Common
         private const string SfxVolumeKey = "settings.sfxVolume";
         private const string FrameRateKey = "settings.targetFrameRate";
         private const string VibrationKey = "settings.vibration";
+        private const string SoulEchoGhostKey = "settings.soulEchoGhost";
 
         /// <summary>Âm lượng tổng, 0..1. Áp dụng qua AudioListener.volume.</summary>
         public static float MasterVolume { get; private set; } = 1f;
@@ -34,6 +35,9 @@ namespace LightSouls.Common
         /// <summary>Hệ thống khác chỉ rung máy khi giá trị này là true.</summary>
         public static bool VibrationEnabled { get; private set; } = true;
 
+        /// <summary>Bật/tắt hiển thị Hồn Ảnh (Soul Echo Ghost) trong Daily Run.</summary>
+        public static bool SoulEchoGhostEnabled { get; private set; } = true;
+
         /// <summary>Phát mỗi khi có một cài đặt thay đổi.</summary>
         public static event Action Changed;
 
@@ -45,6 +49,7 @@ namespace LightSouls.Common
             SfxVolume = PlayerPrefs.GetFloat(SfxVolumeKey, 1f);
             TargetFrameRate = NormalizeFrameRate(PlayerPrefs.GetInt(FrameRateKey, HighFrameRate));
             VibrationEnabled = PlayerPrefs.GetInt(VibrationKey, 1) == 1;
+            SoulEchoGhostEnabled = PlayerPrefs.GetInt(SoulEchoGhostKey, 1) == 1;
             Apply();
         }
 
@@ -82,6 +87,13 @@ namespace LightSouls.Common
         {
             VibrationEnabled = value;
             PlayerPrefs.SetInt(VibrationKey, value ? 1 : 0);
+            Changed?.Invoke();
+        }
+
+        public static void SetSoulEchoGhostEnabled(bool value)
+        {
+            SoulEchoGhostEnabled = value;
+            PlayerPrefs.SetInt(SoulEchoGhostKey, value ? 1 : 0);
             Changed?.Invoke();
         }
 

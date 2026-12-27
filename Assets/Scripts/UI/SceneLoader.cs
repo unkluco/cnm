@@ -10,6 +10,8 @@ namespace LightSouls.UI
     /// </summary>
     public static class SceneLoader
     {
+        public const float DefaultFixedDeltaTime = 0.02f;
+
         public static void LoadMainMenu()
         {
             RunState.EndRun(RunEndReason.Abandoned);
@@ -48,6 +50,7 @@ namespace LightSouls.UI
         public static void QuitGame()
         {
             Time.timeScale = 1f;
+            Time.fixedDeltaTime = DefaultFixedDeltaTime;
 #if UNITY_EDITOR
             UnityEditor.EditorApplication.isPlaying = false;
 #else
@@ -58,6 +61,7 @@ namespace LightSouls.UI
         private static void Load(string sceneName)
         {
             Time.timeScale = 1f;
+            Time.fixedDeltaTime = DefaultFixedDeltaTime;
             SceneManager.LoadScene(sceneName);
         }
     }

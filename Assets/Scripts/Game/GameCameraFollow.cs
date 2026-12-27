@@ -1,6 +1,7 @@
 using UnityEngine;
 using LightSouls.Combat.Effects;
 using LightSouls.Combat.Bosses;
+using LightSouls.Combat.Juice;
 
 namespace LightSouls.Game
 {
@@ -24,15 +25,61 @@ namespace LightSouls.Game
         [Tooltip("Thời gian bám theo, giây. Càng nhỏ càng bám sát.")]
         [SerializeField] private float smoothTime = 0.12f;
 
+        [Header("Trauma Camera Shake")]
+        [SerializeField] private bool enableTraumaShaker = true;
+        [SerializeField] private TraumaCameraShaker traumaShaker;
+
         private Vector3 velocity;
         private Vector3 followPosition;
         private float impulse, impulseTime;
         private BossEnemy bossFocus;
 
+        public TraumaCameraShaker TraumaShaker => traumaShaker;
+        public bool IsTraumaShakerEnabled => enableTraumaShaker && traumaShaker != null;
+        public Vector3 FollowPosition => followPosition;
+
+        public void SetTraumaShakerEnabled(bool enabled)
+        {
+            enableTraumaShaker = enabled;
+            if (enabled)
+            {
+                EnsureTraumaPivot();
+            }
+            else if (traumaShaker != null)
+            {
+                traumaShaker.ClearTrauma();
+            }
+        }
+
+        private void EnsureTraumaPivot()
+        {
+            if (traumaShaker != null)
+            {
+                return;
+            }
+
+            traumaShaker = GetComponentInChildren<TraumaCameraShaker>(true);
+            if (traumaShaker != null)
+            {
+                return;
+            }
+
+            var pivot = new GameObject("CameraShakePivot");
+            pivot.transform.SetParent(transform, false);
+            pivot.transform.localPosition = Vector3.zero;
+            pivot.transform.localRotation = Quaternion.identity;
+            pivot.transform.localScale = Vector3.one;
+            traumaShaker = pivot.AddComponent<TraumaCameraShaker>();
+        }
+
         private void Awake()
         {
             transform.rotation = Quaternion.Euler(pitch, 0f, 0f);
             followPosition = transform.position;
+            if (enableTraumaShaker)
+            {
+                EnsureTraumaPivot();
+            }
         }
 
         private void OnEnable() => CombatImpactFeedback.Impact += OnImpact;
@@ -43,6 +90,16 @@ namespace LightSouls.Game
             if (target == null) return;
             float distanceToImpact = Vector3.Distance(target.position, point);
             float attenuation = 1f - Mathf.Clamp01(distanceToImpact / 10f);
+            if (enableTraumaShaker)
+            {
+                EnsureTraumaPivot();
+                if (traumaShaker != null)
+                {
+                    traumaShaker.AddTrauma(Mathf.Clamp01(strength * attenuation * 0.65f));
+                }
+                return;
+            }
+
             impulse = Mathf.Max(impulse, .15f * strength * attenuation);
             impulseTime = Mathf.Max(impulseTime, .15f);
         }
@@ -56,6 +113,10 @@ namespace LightSouls.Game
                 velocity = Vector3.zero;
                 followPosition = DesiredPosition();
                 impulse = impulseTime = 0f;
+                if (traumaShaker != null)
+                {
+                    traumaShaker.ClearTrauma();
+                }
                 transform.position = followPosition;
             }
         }
@@ -69,8 +130,25 @@ namespace LightSouls.Game
                 return;
             }
 
-            transform.rotation = Quaternion.Euler(pitch, 0f, 0f);
+            Quaternion baseRotation = Quaternion.Euler(pitch, 0f, 0f);
             followPosition = Vector3.SmoothDamp(followPosition, DesiredPosition(), ref velocity, smoothTime);
+            if (enableTraumaShaker && traumaShaker != null)
+            {
+                if (Time.timeScale <= 0f)
+                {
+                    transform.position = followPosition;
+                    transform.rotation = baseRotation;
+                    return;
+                }
+
+                Vector3 posOffset = traumaShaker.CurrentPositionOffset;
+                Vector3 eulerOffset = traumaShaker.CurrentEulerOffset;
+                transform.position = followPosition + baseRotation * posOffset;
+                transform.rotation = baseRotation * Quaternion.Euler(eulerOffset);
+                return;
+            }
+
+            transform.rotation = baseRotation;
             Vector3 shake = Vector3.zero;
             if (impulseTime > 0f)
             {

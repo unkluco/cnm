@@ -26,6 +26,8 @@ namespace LightSouls.Game
             public Image Background;
             public Outline Border;
             public Text Label;
+            public bool HasState;
+            public bool LastActive;
         }
 
         private static readonly Color ActiveBg = new Color32(118, 82, 34, 245);
@@ -50,9 +52,14 @@ namespace LightSouls.Game
 
         private readonly List<ToggleBinding> toggleBindings = new List<ToggleBinding>();
         private Text arModeButtonLabel;
+        private string cachedSceneName = string.Empty;
         private string builtSceneName = string.Empty;
         private bool drawerOpen;
         private bool weaponPickerOpen;
+        private bool hasVisualState;
+        private bool lastShowDrawer;
+        private bool hasArModeLabelState;
+        private bool lastArBossMode;
 
         private PlayerController cachedPlayer;
         private GameBootstrap cachedGameBootstrap;
@@ -91,7 +98,8 @@ namespace LightSouls.Game
 
         private void Start()
         {
-            RebuildForScene(SceneManager.GetActiveScene().name);
+            cachedSceneName = SceneManager.GetActiveScene().name;
+            RebuildForScene(cachedSceneName);
             RefreshVisibilityAndVisuals();
         }
 
@@ -122,11 +130,12 @@ namespace LightSouls.Game
 
         private void HandleActiveSceneChanged(Scene _, Scene next)
         {
+            cachedSceneName = next.name ?? string.Empty;
             cachedPlayer = null;
             cachedGameBootstrap = null;
             drawerOpen = false;
             weaponPickerOpen = false;
-            RebuildForScene(next.name);
+            RebuildForScene(cachedSceneName);
             RefreshVisibilityAndVisuals();
         }
 
@@ -139,7 +148,7 @@ namespace LightSouls.Game
 
         private void RefreshVisibilityAndVisuals()
         {
-            string sceneName = SceneManager.GetActiveScene().name;
+            string sceneName = cachedSceneName;
             bool modalOpen = BackButtonStack.HasOpenPanel;
             bool showWrench = AdminSandboxState.IsAdminActive && IsGameplayScene(sceneName) && !modalOpen;
 
@@ -159,13 +168,18 @@ namespace LightSouls.Game
                 drawerRoot.SetActive(showDrawer);
             }
 
-            if (wrenchButtonBg != null)
+            if (!hasVisualState || lastShowDrawer != showDrawer)
             {
-                wrenchButtonBg.color = showDrawer ? DarkFantasyTheme.Selected : DarkFantasyTheme.Panel;
-            }
-            if (wrenchButtonBorder != null)
-            {
-                wrenchButtonBorder.effectColor = showDrawer ? ActiveBorder : DarkFantasyTheme.Bronze;
+                hasVisualState = true;
+                lastShowDrawer = showDrawer;
+                if (wrenchButtonBg != null)
+                {
+                    wrenchButtonBg.color = showDrawer ? DarkFantasyTheme.Selected : DarkFantasyTheme.Panel;
+                }
+                if (wrenchButtonBorder != null)
+                {
+                    wrenchButtonBorder.effectColor = showDrawer ? ActiveBorder : DarkFantasyTheme.Bronze;
+                }
             }
 
             if (!showDrawer) return;
@@ -174,6 +188,12 @@ namespace LightSouls.Game
             {
                 var binding = toggleBindings[i];
                 bool active = binding.Getter != null && binding.Getter();
+                if (binding.HasState && binding.LastActive == active)
+                {
+                    continue;
+                }
+                binding.HasState = true;
+                binding.LastActive = active;
                 if (binding.Background != null)
                 {
                     binding.Background.color = active ? ActiveBg : InactiveBg;
@@ -191,7 +211,13 @@ namespace LightSouls.Game
             if (arModeButtonLabel != null)
             {
                 var ar = SandboxARRegistry.Current;
-                arModeButtonLabel.text = ar != null && ar.IsBossMode ? "Đổi: Quái" : "Đổi: Boss";
+                bool isBossMode = ar != null && ar.IsBossMode;
+                if (!hasArModeLabelState || lastArBossMode != isBossMode)
+                {
+                    hasArModeLabelState = true;
+                    lastArBossMode = isBossMode;
+                    arModeButtonLabel.text = isBossMode ? "Đổi: Quái" : "Đổi: Boss";
+                }
             }
         }
 
@@ -382,6 +408,7 @@ namespace LightSouls.Game
 
             toggleBindings.Clear();
             arModeButtonLabel = null;
+            hasArModeLabelState = false;
             weaponListContainer = null;
             weaponPickerHeaderLabel = null;
 
@@ -625,9 +652,9 @@ namespace LightSouls.Game
         {
             if (drawerOpen == open) return;
             drawerOpen = open;
-            if (drawerOpen && !string.Equals(builtSceneName, SceneManager.GetActiveScene().name, StringComparison.OrdinalIgnoreCase))
+            if (drawerOpen && !string.Equals(builtSceneName, cachedSceneName, StringComparison.OrdinalIgnoreCase))
             {
-                RebuildForScene(SceneManager.GetActiveScene().name);
+                RebuildForScene(cachedSceneName);
             }
             RefreshVisibilityAndVisuals();
         }

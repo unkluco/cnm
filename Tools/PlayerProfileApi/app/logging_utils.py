@@ -6,7 +6,11 @@ from typing import Iterable
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.=]+", re.IGNORECASE)
 _AIO_KEY_PATTERN = re.compile(r"\baio_[A-Za-z0-9]{10,}\b")
 _SECRET_KV_PATTERN = re.compile(
-    r'("(?:password|passwordHash|accessToken|jwtSecret|adafruitIoKey|x-aio-key)"\s*:\s*)"[^"]*"',
+    r'("(?:password|passwordHash|accessToken|jwtSecret|adafruitIoKey|x-aio-key|api[_-]?key|secret|token|authorization)"\s*:\s*)"[^"]*"',
+    re.IGNORECASE,
+)
+_SECRET_EQ_PATTERN = re.compile(
+    r'(\b(?:password|passwd|pwd|passwordHash|accessToken|jwtSecret|adafruitIoKey|x-aio-key|api[_-]?key|secret|token|authorization)\s*[=:]\s*)(?!["\[])([^\s,&;]+)',
     re.IGNORECASE,
 )
 
@@ -19,6 +23,7 @@ def redact_sensitive_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     masked = _BEARER_PATTERN.sub(r"\1[REDACTED]", text)
     masked = _AIO_KEY_PATTERN.sub("aio_[REDACTED]", masked)
     masked = _SECRET_KV_PATTERN.sub(r'\1"[REDACTED]"', masked)
+    masked = _SECRET_EQ_PATTERN.sub(r"\1[REDACTED]", masked)
 
     for secret in extra_secrets:
         if secret and len(secret) >= 6:
@@ -64,6 +69,7 @@ def configure_logging(level_name: str = "INFO", extra_secrets: Iterable[str] = (
     redacting_filter = SecretRedactingFilter(extra_secrets)
     root_logger = logging.getLogger()
     for handler in root_logger.handlers:
+        handler.filters = [f for f in handler.filters if not isinstance(f, SecretRedactingFilter)]
         handler.addFilter(redacting_filter)
 
     # Tắt log chi tiết URL/header của httpx để tránh lộ đường dẫn hoặc header nếu có

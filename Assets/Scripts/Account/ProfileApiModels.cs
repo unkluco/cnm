@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace LightSouls.Account
 {
@@ -154,5 +155,117 @@ namespace LightSouls.Account
             bool retryable = false,
             int retryAfterSeconds = 0)
             => new ApiResult<T>(false, statusCode, default, errorCode ?? string.Empty, errorMessage ?? string.Empty, retryable, retryAfterSeconds);
+    }
+
+    [Serializable]
+    public class DailySubmitResponseDto
+    {
+        public bool accepted;
+        public bool duplicate;
+        public bool isPersonalBest;
+        public string utcDay;
+        public int seed;
+        public int score;
+        public int ticks;
+        public int rank;
+        public int bestScore;
+        public int bestTicks;
+        public string finalDigest;
+        public string reason;
+        public bool experimental;
+        public string verificationMode;
+        public int computedScore;
+        public string serverUtcDay;
+    }
+
+    [Serializable]
+    public class DailyLeaderboardEntryDto
+    {
+        public int rank;
+        public string playerId;
+        public string displayName;
+        public int bestScore;
+        public int bestTicks;
+        public string submittedAt;
+    }
+
+    [Serializable]
+    public class DailyLeaderboardResponseDto
+    {
+        public string utcDay;
+        public List<DailyLeaderboardEntryDto> entries = new List<DailyLeaderboardEntryDto>();
+        public bool experimental;
+        public string verificationMode;
+        public string serverUtcDay;
+    }
+
+    [Serializable]
+    public class RuneMasteryEntryDto
+    {
+        public string glyphId;
+        public int castCount;
+    }
+
+    [Serializable]
+    public sealed class DeviceProgressionCounterDto
+    {
+        public string deviceId;
+        public int roomsCleared;
+        public int bossesDefeated;
+        public int dailyRunsCompleted;
+        public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+    }
+
+    [Serializable]
+    public class UpdatePlayerProgressionRequestDto
+    {
+        public int roomsCleared;
+        public int bossesDefeated;
+        public int dailyRunsCompleted;
+        public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+        public List<DeviceProgressionCounterDto> deviceCounters = new List<DeviceProgressionCounterDto>();
+        public List<string> unlockedAchievementIds = new List<string>();
+        public int progressionVersion;
+    }
+
+    [Serializable]
+    public class PlayerProgressionDto
+    {
+        public int schemaVersion;
+        public string playerId;
+        public int roomsCleared;
+        public int bossesDefeated;
+        public int dailyRunsCompleted;
+        public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+        public List<DeviceProgressionCounterDto> deviceCounters = new List<DeviceProgressionCounterDto>();
+        public List<string> unlockedAchievementIds = new List<string>();
+        public bool hasProgression;
+        public int progressionVersion;
+        public string updatedAt;
+    }
+
+    [Serializable]
+    public class TelemetryEventDto
+    {
+        public string eventType;
+        public string status;
+        public float metricMs;
+        public string detail;
+        public string occurredAtUtc;
+    }
+
+    [Serializable]
+    public class TelemetryBatchRequestDto
+    {
+        public string sessionId;
+        public string clientVersion;
+        public List<TelemetryEventDto> events = new List<TelemetryEventDto>();
+    }
+
+    [Serializable]
+    public class TelemetryBatchResponseDto
+    {
+        public int accepted;
+        public string receivedAt;
     }
 }

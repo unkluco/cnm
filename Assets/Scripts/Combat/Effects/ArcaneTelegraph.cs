@@ -13,6 +13,8 @@ namespace LightSouls.Combat.Effects
     {
         private const float SurfaceHeight = .08f;
         private static readonly Color DangerEdge = new Color(1f, .28f, .13f, 1f);
+        private static readonly System.Collections.Generic.List<ArcaneTelegraph> ActiveTelegraphs = new System.Collections.Generic.List<ArcaneTelegraph>(16);
+        public static System.Collections.Generic.IReadOnlyList<ArcaneTelegraph> Active => ActiveTelegraphs;
         private LineRenderer outline, innerOutline;
         private MeshRenderer surface;
         private MaterialPropertyBlock properties;
@@ -34,6 +36,19 @@ namespace LightSouls.Combat.Effects
         public float SectorAngle { get; private set; }
         public float Progress { get; private set; }
         public bool IsVisible => surface != null && surface.enabled;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStatic() => ActiveTelegraphs.Clear();
+
+        private void OnEnable()
+        {
+            if (!ActiveTelegraphs.Contains(this)) ActiveTelegraphs.Add(this);
+        }
+
+        private void OnDisable()
+        {
+            ActiveTelegraphs.Remove(this);
+        }
 
         public static ArcaneTelegraph Circle(string name, Vector3 center, float radius, Color color,
             float windup, CombatVfxElement element = CombatVfxElement.Steel, TelegraphStyle style = TelegraphStyle.Danger,

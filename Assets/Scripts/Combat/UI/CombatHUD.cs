@@ -53,6 +53,10 @@ namespace LightSouls.Combat.UI
         private PlayerController _subscribedPlayer;
         private Image attackCooldownShade;
         private Text attackCooldownText,tacticalCooldownText;
+        private int _lastAttackTenths = -1;
+        private int _lastTacticalTenths = -2;
+        private bool _lastTacticalReady;
+        private bool _lastHasTactic;
         private RuneCastingHud runeHud;
         public Text AttackCooldownText=>attackCooldownText;
         public RuneCastingHud RuneHud=>runeHud;
@@ -168,16 +172,37 @@ namespace LightSouls.Combat.UI
             {
                 float remaining=player.Combat.AttackCooldownRemaining;
                 bool cooling=remaining>.035f;
-                attackCooldownShade.gameObject.SetActive(cooling);attackCooldownShade.fillAmount=player.Combat.AttackCooldownRatio;
-                attackCooldownText.gameObject.SetActive(cooling);attackCooldownText.text=cooling?remaining.ToString("0.0"):string.Empty;
+                if(attackCooldownShade.gameObject.activeSelf!=cooling)attackCooldownShade.gameObject.SetActive(cooling);
+                if(cooling)attackCooldownShade.fillAmount=player.Combat.AttackCooldownRatio;
+                if(attackCooldownText.gameObject.activeSelf!=cooling)attackCooldownText.gameObject.SetActive(cooling);
+                int attackTenths=cooling?Mathf.RoundToInt(remaining*10f):-1;
+                if(attackTenths!=_lastAttackTenths)
+                {
+                    _lastAttackTenths=attackTenths;
+                    attackCooldownText.text=cooling?remaining.ToString("0.0"):string.Empty;
+                }
                 var w=player.Combat.CurrentWeaponData;
                 bool hasTactic=runeHud==null&&w!=null&&w.HasTacticalSkill;
                 if(tacticalCooldownText!=null)
                 {
-                    tacticalCooldownText.gameObject.SetActive(hasTactic);
-                    float special=player.Combat.TacticalCooldownRemaining;
-                    tacticalCooldownText.text=special>.05f?"KỸ NĂNG · "+special.ToString("0.0")+"s":"KỸ NĂNG SẴN SÀNG";
-                    tacticalCooldownText.color=special>.05f?DarkFantasyTheme.Muted:DarkFantasyTheme.Gold;
+                    if(hasTactic!=_lastHasTactic)
+                    {
+                        _lastHasTactic=hasTactic;
+                        tacticalCooldownText.gameObject.SetActive(hasTactic);
+                        if(!hasTactic){_lastTacticalTenths=-2;_lastTacticalReady=false;}
+                    }
+                    if(hasTactic)
+                    {
+                        float special=player.Combat.TacticalCooldownRemaining;
+                        bool ready=special<=.05f;
+                        int tacticalTenths=ready?-1:Mathf.RoundToInt(special*10f);
+                        if(ready!=_lastTacticalReady||tacticalTenths!=_lastTacticalTenths)
+                        {
+                            _lastTacticalReady=ready;_lastTacticalTenths=tacticalTenths;
+                            tacticalCooldownText.text=ready?"KỸ NĂNG SẴN SÀNG":"KỸ NĂNG · "+special.ToString("0.0")+"s";
+                            tacticalCooldownText.color=ready?DarkFantasyTheme.Gold:DarkFantasyTheme.Muted;
+                        }
+                    }
                 }
             }
             // Cập nhật hiển thị thời gian hồi chiêu của nút Skill nếu có

@@ -11,6 +11,24 @@ namespace LightSouls.Combat.Weapons
 {
     public enum WeaponCastKind { None, Blink, StoneWall, IceWall, Ward }
 
+    public readonly struct DisplacementOutcome
+    {
+        public readonly bool Moved;
+        public readonly bool HitWall;
+        public readonly bool HitTemporaryRuneWall;
+        public readonly Vector3 ImpactPoint;
+        public readonly float BlockedDistance;
+
+        public DisplacementOutcome(bool moved, bool hitWall, bool hitTemporaryRuneWall, Vector3 impactPoint, float blockedDistance)
+        {
+            Moved = moved;
+            HitWall = hitWall;
+            HitTemporaryRuneWall = hitTemporaryRuneWall;
+            ImpactPoint = impactPoint;
+            BlockedDistance = blockedDistance;
+        }
+    }
+
     /// <summary>Terrain and displacement are real physics/NavMesh operations, never just VFX.</summary>
     public static class WeaponTactics
     {
@@ -98,16 +116,57 @@ namespace LightSouls.Combat.Weapons
             return false;
         }
 
-        public static bool TryDisplace(EnemyBase enemy,Vector3 direction,float distance)
+        public static bool DetectWallImpact(Vector3 origin, Vector3 direction, float distance, float radius, out Vector3 impactPoint, out bool hitTemporaryWall)
         {
-            if(enemy==null||enemy.IsDead||enemy.IsCharmed||enemy is BossEnemy)return false;
-            var agent=enemy.GetComponent<NavMeshAgent>();
-            if(agent==null||!agent.isOnNavMesh)return false;
-            if(!TryFindTravel(enemy.transform.position,direction,Mathf.Clamp(distance,.6f,3.8f),agent.radius,false,out var p))return false;
-            // Warp to the constrained endpoint and explicitly interrupt a pending windup.
-            if(!agent.Warp(p))return false;
-            agent.ResetPath();enemy.TryStun(.22f,out _);
-            return true;
+            impactPoint = origin;
+            hitTemporaryWall = false;
+            Vector3 flatDir = Flat(direction);
+            float castDist = Mathf.Max(0.1f, distance);
+            if (Physics.SphereCast(origin + Vector3.up * 0.86f, Mathf.Max(0.15f, radius), flatDir, out RaycastHit hit, castDist, EnvironmentMask, QueryTriggerInteraction.Ignore))
+            {
+                impactPoint = hit.point;
+                hitTemporaryWall = hit.collider != null && hit.collider.GetComponentInParent<TemporaryRuneWall>() != null;
+                return true;
+            }
+            return false;
+        }
+
+        public static bool TryDisplace(EnemyBase enemy, Vector3 direction, float distance)
+        {
+            return TryDisplace(enemy, direction, distance, out _);
+        }
+
+        public static bool TryDisplace(EnemyBase enemy, Vector3 direction, float distance, out DisplacementOutcome outcome)
+        {
+            outcome = default;
+            if (enemy == null || enemy.IsDead || enemy.IsCharmed || enemy is BossEnemy) return false;
+            var agent = enemy.GetComponent<NavMeshAgent>();
+            if (agent == null || !agent.isOnNavMesh) return false;
+            Vector3 origin = enemy.transform.position;
+            float clampedDistance = Mathf.Clamp(distance, 0.6f, 3.8f);
+            bool hitWall = DetectWallImpact(origin, direction, clampedDistance, agent.radius, out Vector3 impactPoint, out bool hitTempWall);
+            float blockedDistance = 0f;
+            if (hitWall)
+            {
+                Vector3 delta = impactPoint - origin;
+                delta.y = 0f;
+                blockedDistance = Mathf.Max(0f, clampedDistance - delta.magnitude);
+            }
+
+            bool moved = false;
+            if (TryFindTravel(origin, direction, clampedDistance, agent.radius, false, out var p))
+            {
+                // Warp to the constrained endpoint and explicitly interrupt a pending windup.
+                if (agent.Warp(p))
+                {
+                    agent.ResetPath();
+                    enemy.TryStun(0.22f, out _);
+                    moved = true;
+                }
+            }
+
+            outcome = new DisplacementOutcome(moved, hitWall, hitTempWall, impactPoint, blockedDistance);
+            return moved;
         }
     }
 }

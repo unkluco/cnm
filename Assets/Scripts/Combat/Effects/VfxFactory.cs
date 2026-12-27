@@ -11,6 +11,8 @@ namespace LightSouls.Combat.Effects
         public static Material Material => ArcaneVfxMaterials.Particle(ArcaneParticlePattern.Glow);
         private static readonly Color Ember = new Color(1f, .42f, .075f, 1f);
         private static readonly Color Smoke = new Color(.26f, .22f, .26f, .63f);
+        private static Mesh _stoneChipMesh;
+        private static bool _stoneChipMeshLoaded;
         private const string TrailName = "VFX_ProjectileTrail";
 
         public static ParticleSystem Burst(Vector3 position, Color color, int count = 16, float speed = 4f,
@@ -139,8 +141,12 @@ namespace LightSouls.Combat.Effects
             var debris = Create("VFX_StoneChips", null, point, ArcaneParticlePattern.Solid, true);
             ConfigureBurst(debris, new Color(.47f, .43f, .43f, 1f), 9, Mathf.Clamp(radius * 1.7f, 2f, 4f), .24f, .58f, 1.1f);
             var renderer = debris.GetComponent<ParticleSystemRenderer>();
-            var chunk = Resources.Load<Mesh>("Art/DarkFantasy/Meshes/BeveledBox");
-            if (chunk != null) { renderer.renderMode = ParticleSystemRenderMode.Mesh; renderer.mesh = chunk; }
+            if (!_stoneChipMeshLoaded)
+            {
+                _stoneChipMesh = Resources.Load<Mesh>("Art/DarkFantasy/Meshes/BeveledBox");
+                _stoneChipMeshLoaded = true;
+            }
+            if (_stoneChipMesh != null) { renderer.renderMode = ParticleSystemRenderMode.Mesh; renderer.mesh = _stoneChipMesh; }
             var main = debris.main; main.startRotation3D = true;
             main.startRotationX = new ParticleSystem.MinMaxCurve(0f, Mathf.PI * 2f); main.startRotationY = main.startRotationX; main.startRotationZ = main.startRotationX;
             var shape = debris.shape; shape.enabled = true; shape.shapeType = ParticleSystemShapeType.Sphere; shape.radius = radius * .17f;
