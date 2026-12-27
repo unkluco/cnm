@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
+using UnityEngine;
 
 namespace LightSouls.Game.Replay
 {
     public sealed class RunReplayRecorder
     {
+        private readonly SoulEchoRecorderBuffer _echoBuffer = new SoulEchoRecorderBuffer();
         private RunReplayLog _log;
         private string _lastHash;
         private int _lastEventTick;
@@ -14,6 +16,8 @@ namespace LightSouls.Game.Replay
         private bool _finalized;
 
         public bool IsRecording => _log != null && !_finalized;
+        public int EchoKeyframeCount => _echoBuffer.KeyframeCount;
+        public int EchoEventCount => _echoBuffer.EventCount;
 
         public void StartRun(string utcDay, int seed, bool isDailyRun, string gameVersion, int saveVersion)
         {
@@ -37,12 +41,41 @@ namespace LightSouls.Game.Replay
                 finalDigest = string.Empty
             };
 
+            _echoBuffer.Reset(seed);
             _lastHash = RunReplayLog.ComputeGenesisHash(_log.formatVersion, utcDay, seed);
             _lastEventTick = 0;
             _lastCheckpointTick = 0;
             _hasEvent = false;
             _hasCheckpoint = false;
             _finalized = false;
+        }
+
+        public bool RecordMotionSample(float timeSeconds, Vector3 position, float yawDeg)
+        {
+            if (_log == null || _finalized)
+                return false;
+            return _echoBuffer.RecordMotion(timeSeconds, position, yawDeg);
+        }
+
+        public bool RecordEchoRuneCast(float timeSeconds, int glyphId, bool perfectInk = false)
+        {
+            if (_log == null || _finalized)
+                return false;
+            SoulEchoEventKind kind = perfectInk ? SoulEchoEventKind.PerfectInkCast : SoulEchoEventKind.RuneCast;
+            byte clampedGlyph = glyphId >= 0 && glyphId <= 255 ? (byte)glyphId : (byte)255;
+            return _echoBuffer.RecordEvent(timeSeconds, kind, clampedGlyph, perfectInk ? (byte)1 : (byte)0);
+        }
+
+        public bool RecordEchoEvent(float timeSeconds, SoulEchoEventKind kind, byte glyphId = 255, byte flags = 0)
+        {
+            if (_log == null || _finalized)
+                return false;
+            return _echoBuffer.RecordEvent(timeSeconds, kind, glyphId, flags);
+        }
+
+        public byte[] BuildSoulEchoPayload(int maxBytes = SoulEchoCodec.MaxBinaryBytes)
+        {
+            return _echoBuffer.BuildPayload(maxBytes);
         }
 
         public bool RecordEvent(int tick, ReplayEventKind kind, int arg0 = 0, int arg1 = 0)

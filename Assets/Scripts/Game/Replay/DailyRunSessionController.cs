@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using LightSouls.Account;
+using LightSouls.Common;
 using LightSouls.MapGeneration;
 using UnityEngine;
 
@@ -28,6 +29,7 @@ namespace LightSouls.Game.Replay
         private readonly IProfileApi _api;
         private readonly DailySubmissionQueue _queue;
         private readonly DailyDungeonCoordinator _coordinator;
+        private readonly SoulEchoRecorderBuffer _echoBuffer = new SoulEchoRecorderBuffer();
         private readonly Func<DateTime> _utcClock;
         private readonly bool _autoFlushOnLogin;
 
@@ -42,6 +44,9 @@ namespace LightSouls.Game.Replay
         public DailyRunSession ActiveSession => _coordinator.ActiveSession;
         public int PendingQueueCount => _queue != null ? _queue.Count : 0;
         public string LastFinalDigest { get; private set; } = string.Empty;
+        public byte[] LastSoulEchoBytes { get; private set; }
+        public string LastSoulEchoBase64 { get; private set; } = string.Empty;
+        public bool IsSoulEchoGhostEnabled => GameSettings.SoulEchoGhostEnabled;
         public string LastError => _coordinator.LastError;
         public DailyQueueFlushReport LastFlushReport { get; private set; }
 
@@ -120,6 +125,9 @@ namespace LightSouls.Game.Replay
             if (started)
             {
                 LastFinalDigest = string.Empty;
+                LastSoulEchoBytes = null;
+                LastSoulEchoBase64 = string.Empty;
+                _echoBuffer.Reset(_coordinator.ActiveSession.Seed);
             }
             return started;
         }
@@ -131,8 +139,42 @@ namespace LightSouls.Game.Replay
             if (started)
             {
                 LastFinalDigest = string.Empty;
+                LastSoulEchoBytes = null;
+                LastSoulEchoBase64 = string.Empty;
+                _echoBuffer.Reset(_coordinator.ActiveSession.Seed);
             }
             return started;
+        }
+
+        public void SetSoulEchoGhostEnabled(bool enabled) => GameSettings.SetSoulEchoGhostEnabled(enabled);
+
+        public bool RecordGhostSample(float timeSeconds, Vector3 position, float yawDeg)
+        {
+            return _coordinator.IsActive && _echoBuffer.RecordMotion(timeSeconds, position, yawDeg);
+        }
+
+        public bool RecordGhostRuneCast(float timeSeconds, int glyphId, bool perfectInk = false)
+        {
+            if (!_coordinator.IsActive)
+                return false;
+            SoulEchoEventKind kind = perfectInk ? SoulEchoEventKind.PerfectInkCast : SoulEchoEventKind.RuneCast;
+            byte clampedGlyph = glyphId >= 0 && glyphId <= 255 ? (byte)glyphId : (byte)255;
+            return _echoBuffer.RecordEvent(timeSeconds, kind, clampedGlyph, perfectInk ? (byte)1 : (byte)0);
+        }
+
+        public byte[] BuildCurrentSoulEchoBytes(int maxBytes = SoulEchoCodec.MaxBinaryBytes)
+        {
+            return _echoBuffer.BuildPayload(maxBytes);
+        }
+
+        public bool AttachGhostPlayer(SoulEchoGhostPlayer ghostPlayer, byte[] ghostPayload, float floorY = 0f)
+        {
+            if (ghostPlayer == null || ghostPayload == null || !_coordinator.IsActive)
+                return false;
+            if (!ghostPlayer.LoadPayload(ghostPayload, out _))
+                return false;
+            ghostPlayer.StartPlayback(floorY);
+            return true;
         }
 
         public bool RecordRoomEntered(int tick, int roomIndex) => _coordinator.RecordRoomEntered(tick, roomIndex);
@@ -176,6 +218,12 @@ namespace LightSouls.Game.Replay
             result.SubmitJson = submitJson;
             result.FinalDigest = verifiedLog.finalDigest;
             LastFinalDigest = verifiedLog.finalDigest;
+            LastSoulEchoBytes = _echoBuffer.KeyframeCount > 0 || _echoBuffer.EventCount > 0
+                ? _echoBuffer.BuildPayload(SoulEchoCodec.MaxBinaryBytes)
+                : null;
+            LastSoulEchoBase64 = LastSoulEchoBytes != null
+                ? Convert.ToBase64String(LastSoulEchoBytes)
+                : string.Empty;
 
             DateTime now = GetUtcNow();
             if (_api == null || !AccountSession.IsCloudSyncEnabled)
