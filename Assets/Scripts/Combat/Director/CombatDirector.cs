@@ -51,13 +51,35 @@ namespace LightSouls.Combat.Director
         private int[] _assignmentScratch;
 
         private AttackTokenPool _tokenPool;
+        private PlayerHabitProfiler _habitProfiler;
         private readonly HashSet<int> _distinctAgentsGranted = new HashSet<int>();
         private float _lastTickTime;
         private bool _hasTicked;
+        private float _nextDualBossGrantAt;
 
         public CombatDirectorConfig Config => config;
         public AttackTokenPool TokenPool => EnsureTokenPool();
+        public PlayerHabitProfiler HabitProfiler => _habitProfiler ?? PlayerHabitProfiler.RunInstance;
         public Transform Target => target;
+        public bool EnforceDualBossTokenSync { get; set; } = true;
+        public float DualBossStaggerCooldownSeconds { get; set; } = 0.9f;
+        public int RegisteredBossCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    BossEnemy boss = ResolveBoss(_entries[i].Adapter);
+                    if (boss != null && !boss.IsDead)
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+        public bool IsDualBossSyncActive => EnforceDualBossTokenSync && RegisteredBossCount >= 2;
         public int RegisteredCount => _adapters.Count;
         public int ActiveLeaseCount => EnsureTokenPool().ActiveLeaseCount;
         public int UsedTokenBudget => EnsureTokenPool().UsedBudget;
@@ -89,6 +111,14 @@ namespace LightSouls.Combat.Director
 
         private void OnDestroy()
         {
+            if (_habitProfiler != null)
+            {
+                _habitProfiler.UnbindPlayer();
+            }
+            else
+            {
+                PlayerHabitProfiler.RunInstance.UnbindPlayer();
+            }
             for (int i = 0; i < _entries.Count; i++)
             {
                 UnsubscribeBoss(_entries[i]);
@@ -97,6 +127,54 @@ namespace LightSouls.Combat.Director
             _adapters.Clear();
             _entryByAgentId.Clear();
             _tokenPool?.Clear();
+        }
+
+        public void SetHabitProfiler(PlayerHabitProfiler profiler)
+        {
+            _habitProfiler = profiler;
+            if (target != null)
+            {
+                HabitProfiler.BindPlayer(target.GetComponent<PlayerController>());
+            }
+        }
+
+        private static BossEnemy ResolveBoss(DirectedEnemyAdapter adapter)
+        {
+            if (adapter == null) return null;
+            return adapter.Boss != null ? adapter.Boss : adapter.GetComponent<BossEnemy>();
+        }
+
+        public bool CanBossStartAttack(BossEnemy boss)
+        {
+            if (!IsDualBossSyncActive || boss == null)
+            {
+                return true;
+            }
+
+            AttackTokenPool pool = EnsureTokenPool();
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                DirectedEnemyAdapter adapter = _entries[i].Adapter;
+                if (adapter != null && ResolveBoss(adapter) == boss)
+                {
+                    return pool.HasActiveToken(adapter.AgentId);
+                }
+            }
+            return false;
+        }
+
+        private bool HasActiveBossToken(AttackTokenPool pool)
+        {
+            for (int i = 0; i < _entries.Count; i++)
+            {
+                DirectedEnemyAdapter adapter = _entries[i].Adapter;
+                BossEnemy boss = ResolveBoss(adapter);
+                if (boss != null && !boss.IsDead && pool.HasActiveToken(adapter.AgentId))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public void SetConfig(CombatDirectorConfig newConfig)
@@ -109,6 +187,10 @@ namespace LightSouls.Combat.Director
         public void SetTarget(Transform newTarget)
         {
             target = newTarget;
+            if (target != null)
+            {
+                HabitProfiler.BindPlayer(target.GetComponent<PlayerController>());
+            }
         }
 
         public void Register(DirectedEnemyAdapter adapter)
@@ -181,6 +263,10 @@ namespace LightSouls.Combat.Director
 
             if (released)
             {
+                if (ResolveBoss(adapter) != null && IsDualBossSyncActive)
+                {
+                    _nextDualBossGrantAt = now + Mathf.Max(0f, DualBossStaggerCooldownSeconds);
+                }
                 adapter.HandleTokenRevoked();
             }
         }
@@ -442,6 +528,8 @@ namespace LightSouls.Combat.Director
         {
             AttackTokenPool pool = EnsureTokenPool();
             _pendingRequests.Clear();
+            bool dualBossSync = IsDualBossSyncActive;
+            bool blockBossGrants = dualBossSync && (HasActiveBossToken(pool) || now < _nextDualBossGrantAt);
 
             for (int i = 0; i < _entries.Count; i++)
             {
@@ -456,18 +544,55 @@ namespace LightSouls.Combat.Director
                 }
 
                 entry.WaitSeconds += dt > 0f ? dt : 0f;
+                bool isBoss = ResolveBoss(adapter) != null;
+                if (isBoss && blockBossGrants)
+                {
+                    continue;
+                }
+
                 float distance = Vector3.Distance(adapter.transform.position, targetPos);
+                bool bossImmune = isBoss && dualBossSync ? false : adapter.IsBossImmune;
+                CombatRole role = isBoss ? CombatRole.Boss : adapter.Role;
                 _pendingRequests.Add(new TokenRequest(
                     adapter.AgentId,
-                    adapter.Role,
+                    role,
                     adapter.TokenCost,
                     distance,
                     entry.HasLos,
                     entry.WaitSeconds,
-                    adapter.IsBossImmune));
+                    bossImmune));
             }
 
             if (_pendingRequests.Count == 0) return;
+
+            if (dualBossSync)
+            {
+                // Cap pending dual-boss requests to the single highest-wait/closest eligible boss
+                // so two bosses cannot both be granted inside the same tick.
+                int bestBossIdx = -1;
+                float bestPriority = float.NegativeInfinity;
+                for (int i = 0; i < _pendingRequests.Count; i++)
+                {
+                    TokenRequest req = _pendingRequests[i];
+                    if (req.Role != CombatRole.Boss) continue;
+                    float priority = AttackTokenPool.ComputePriority(req);
+                    if (priority > bestPriority)
+                    {
+                        bestPriority = priority;
+                        bestBossIdx = i;
+                    }
+                }
+                if (bestBossIdx >= 0)
+                {
+                    for (int i = _pendingRequests.Count - 1; i >= 0; i--)
+                    {
+                        if (i != bestBossIdx && _pendingRequests[i].Role == CombatRole.Boss)
+                        {
+                            _pendingRequests.RemoveAt(i);
+                        }
+                    }
+                }
+            }
 
             pool.EvaluatePendingRequests(_pendingRequests, now, _grantedLeases);
 
@@ -527,13 +652,13 @@ namespace LightSouls.Combat.Director
             GameObject playerObj = GameObject.FindWithTag("Player");
             if (playerObj != null)
             {
-                target = playerObj.transform;
+                SetTarget(playerObj.transform);
                 return;
             }
             PlayerController pc = FindAnyObjectByType<PlayerController>();
             if (pc != null)
             {
-                target = pc.transform;
+                SetTarget(pc.transform);
             }
         }
 

@@ -38,6 +38,13 @@ namespace LightSouls.Combat.Bosses
         private bool clashActive;
         private RuneGlyph clashGlyph;
         private float clashExpiresAt, clashStaggerUntil;
+        private BossAdaptationSpec activeAdaptation;
+        private float clashWindowScale = 1f;
+        private float clashWindowFlatReduction;
+        private float nextDashHunterTrapAt;
+        private bool dashHunterHooked;
+        private bool reactionHooked;
+        private PlayerMovement hookedMovement;
 
         public BossKind Kind => kind;
         public BossDefinition Definition => definition ?? BossRoster.Get(kind);
@@ -53,11 +60,16 @@ namespace LightSouls.Combat.Bosses
         public RuneGlyph ActiveClashGlyph => clashGlyph;
         public float ClashTimeRemaining => IsClashWindowActive ? Mathf.Max(0f, clashExpiresAt - Time.time) : 0f;
         public bool IsClashStaggered => !IsDead && Time.time < clashStaggerUntil;
+        public bool IsArenaStaggered => !IsDead && Time.time < clashStaggerUntil;
+        public BossAdaptationSpec ActiveAdaptation => activeAdaptation;
+        public bool HasAdaptation => activeAdaptation != null && activeAdaptation.Id != BossAdaptationTraitId.None;
         public event Action<BossEnemy> StateChanged;
         public event Action<BossEnemy,BossCastPlan> StageWarned;
         public event Action<BossEnemy,BossCastPlan,bool> StageResolved;
         public event Action<BossEnemy,RuneGlyph,float> ClashWindowOpened;
         public event Action<BossEnemy,RuneGlyph,bool> ClashWindowEnded;
+        public event Action<BossEnemy,Vector3,float> ChargeProgressed;
+        public event Action<BossEnemy,Vector3> DashHunterTrapSpawned;
         public static event Action<BossEnemy,RuneGlyph,float> AnyClashWindowOpened;
         public static event Action<BossEnemy,RuneGlyph,bool> AnyClashWindowEnded;
 
@@ -112,6 +124,200 @@ namespace LightSouls.Combat.Bosses
         {
             arena=new BossArena(roomBounds,floorY);arenaConfigured=true;
             if(player!=null){_playerController=player;_playerTransform=player.transform;}
+            if(HasAdaptation && activeAdaptation.Id==BossAdaptationTraitId.DashHunter)
+            {
+                HookDashHunter();
+            }
+        }
+
+        public void ApplyAdaptation(BossAdaptationSpec adaptation)
+        {
+            UnhookAdaptationEvents();
+            activeAdaptation = adaptation;
+            if (HasAdaptation)
+            {
+                if (!reactionHooked)
+                {
+                    ElementalReactionResolver.ReactionTriggered += HandleReactionTriggered;
+                    reactionHooked = true;
+                }
+                if (activeAdaptation.Id == BossAdaptationTraitId.DashHunter)
+                {
+                    HookDashHunter();
+                }
+            }
+            StateChanged?.Invoke(this);
+        }
+
+        public void ConfigureClashWindowModifier(float flatReductionSeconds, float scale = 1f)
+        {
+            clashWindowFlatReduction = Mathf.Max(0f, flatReductionSeconds);
+            clashWindowScale = Mathf.Clamp(scale, 0.4f, 1.5f);
+        }
+
+        public float EffectiveClashDuration(float baseDuration)
+        {
+            if (baseDuration <= 0f || float.IsNaN(baseDuration) || float.IsInfinity(baseDuration)) return 0f;
+            return Mathf.Max(0.55f, baseDuration * clashWindowScale - clashWindowFlatReduction);
+        }
+
+        public float ComputeAdaptedDamageMultiplier(
+            CombatVfxElement element,
+            float attackerDistance,
+            RuneGlyph? castGlyph = null,
+            bool isCounterplayTrigger = false)
+        {
+            if (!HasAdaptation) return 1f;
+            if (isCounterplayTrigger) return activeAdaptation.WeaknessMultiplier;
+
+            switch (activeAdaptation.Id)
+            {
+                case BossAdaptationTraitId.AshCarapace:
+                case BossAdaptationTraitId.FrostMirror:
+                case BossAdaptationTraitId.StormGrounder:
+                    return element == activeAdaptation.AdaptedElement ? activeAdaptation.ResistanceMultiplier : 1f;
+
+                case BossAdaptationTraitId.CloseQuartersThorns:
+                    if (attackerDistance > 4.5f && activeAdaptation.WeakToRanged) return activeAdaptation.WeaknessMultiplier;
+                    if (attackerDistance <= 3.5f) return activeAdaptation.ResistanceMultiplier;
+                    return 1f;
+
+                case BossAdaptationTraitId.RangedAegis:
+                    if (attackerDistance <= 3.5f && activeAdaptation.WeakToMelee) return activeAdaptation.WeaknessMultiplier;
+                    if (attackerDistance > 5.0f) return activeAdaptation.ResistanceMultiplier;
+                    return 1f;
+
+                case BossAdaptationTraitId.GlyphNullifier:
+                    if (!castGlyph.HasValue) return 1f;
+                    if (castGlyph.Value == activeAdaptation.AdaptedGlyph) return activeAdaptation.ResistanceMultiplier;
+                    return activeAdaptation.WeakToDifferentGlyph ? activeAdaptation.WeaknessMultiplier : 1f;
+
+                default:
+                    return 1f;
+            }
+        }
+
+        public void ApplyArenaStagger(float durationSeconds = 2.0f, float exposeMultiplier = 1.25f)
+        {
+            if (IsDead) return;
+            if (casting) CancelCast();
+            float safeDuration = Mathf.Max(0.25f, durationSeconds);
+            clashStaggerUntil = Mathf.Max(clashStaggerUntil, Time.time + safeDuration);
+            nextReady = Mathf.Max(nextReady, clashStaggerUntil);
+            float finalExpose = exposeMultiplier;
+            if (HasAdaptation && activeAdaptation.WeakToPillarStagger)
+            {
+                finalExpose = Mathf.Max(finalExpose, activeAdaptation.WeaknessMultiplier);
+            }
+            HealthComponent health = _health != null ? _health : GetComponent<HealthComponent>();
+            if (health != null) health.Expose(finalExpose, safeDuration + 1.0f);
+            StateChanged?.Invoke(this);
+        }
+
+        private void HookDashHunter()
+        {
+            if (dashHunterHooked || _playerController == null) return;
+            PlayerMovement mv = _playerController.Movement != null ? _playerController.Movement : _playerController.GetComponent<PlayerMovement>();
+            if (mv == null) return;
+            hookedMovement = mv;
+            hookedMovement.OnDashExecuted += HandlePlayerDashed;
+            dashHunterHooked = true;
+        }
+
+        private void UnhookAdaptationEvents()
+        {
+            if (reactionHooked)
+            {
+                ElementalReactionResolver.ReactionTriggered -= HandleReactionTriggered;
+                reactionHooked = false;
+            }
+            if (dashHunterHooked)
+            {
+                if (hookedMovement != null)
+                {
+                    hookedMovement.OnDashExecuted -= HandlePlayerDashed;
+                }
+                hookedMovement = null;
+                dashHunterHooked = false;
+            }
+        }
+
+        private void HandleReactionTriggered(ElementalReactionEvent ev)
+        {
+            if (this == null)
+            {
+                ElementalReactionResolver.ReactionTriggered -= HandleReactionTriggered;
+                reactionHooked = false;
+                return;
+            }
+            if (IsDead || !HasAdaptation) return;
+            float maxDist = Definition.Radius + 3.8f;
+            Vector3 delta = ev.Origin - transform.position;
+            delta.y = 0f;
+            if (delta.sqrMagnitude > maxDist * maxDist) return;
+
+            HealthComponent health = _health != null ? _health : GetComponent<HealthComponent>();
+            if (health == null) return;
+
+            if ((ev.Kind == ElementalReactionKind.ThermalShatter && activeAdaptation.WeakToThermalShatter) ||
+                (ev.Kind == ElementalReactionKind.WallSlam && activeAdaptation.WeakToWallSlam))
+            {
+                health.Expose(activeAdaptation.WeaknessMultiplier, 4.0f);
+            }
+        }
+
+        private void HandlePlayerDashed()
+        {
+            if (IsDead || IsStunned || IsClashStaggered || _playerTransform == null) return;
+            if (!HasAdaptation || activeAdaptation.Id != BossAdaptationTraitId.DashHunter) return;
+            if (Time.time < nextDashHunterTrapAt) return;
+
+            nextDashHunterTrapAt = Time.time + 5.5f;
+            Vector3 trapPos = arena.Clamp(_playerTransform.position - _playerTransform.forward * 1.4f, 1.5f);
+            DashHunterTrapSpawned?.Invoke(this, trapPos);
+            if (Application.isPlaying && isActiveAndEnabled)
+            {
+                StartCoroutine(DelayedDashTrapRoutine(trapPos));
+            }
+        }
+
+        private IEnumerator DelayedDashTrapRoutine(Vector3 trapPos)
+        {
+            const float delay = 0.85f;
+            const float radius = 1.85f;
+            Color trapColor = activeAdaptation != null ? activeAdaptation.AccentColor : Definition.Accent;
+            ArcaneTelegraph telegraph = ArcaneTelegraph.Circle(
+                "DashHunterTrap_" + kind,
+                trapPos,
+                radius,
+                trapColor,
+                delay,
+                Definition.Element,
+                TelegraphStyle.Danger,
+                transform);
+            telegraph.ClipToArena(arena.Bounds);
+
+            float elapsed = 0f;
+            while (elapsed < delay && !IsDead)
+            {
+                elapsed += Time.deltaTime;
+                yield return null;
+            }
+            if (telegraph != null) telegraph.Remove();
+            if (IsDead || _playerTransform == null || _playerController == null || _playerController.IsDead) yield break;
+
+            Vector3 delta = _playerTransform.position - trapPos;
+            delta.y = 0f;
+            if (delta.sqrMagnitude <= radius * radius)
+            {
+                HealthComponent playerHp = _playerTransform.GetComponent<HealthComponent>();
+                if (playerHp != null && !playerHp.IsDead)
+                {
+                    playerHp.TakeDamage(new DamageInfo(12f * encounterDamage, gameObject, _playerTransform.position));
+                    StatusEffectReceiver.GetOrAdd(_playerTransform.gameObject).ApplySlow(0.72f, 1.2f);
+                }
+            }
+            VfxFactory.SpellImpact(trapPos, radius * 0.9f, trapColor, Definition.Element);
         }
 
         public override void ApplyChallenge(float hpScale,float damageScale,float recoveryScale)
@@ -159,7 +365,14 @@ namespace LightSouls.Combat.Bosses
                 return;
             }
             StopMoving(); LookAtPlayer();
-            if(Time.time>=nextReady)ExecuteAttack();
+            if(Time.time>=nextReady)
+            {
+                if(HasActiveDirector && _directorAdapter.Director!=null && !_directorAdapter.Director.CanBossStartAttack(this))
+                {
+                    return;
+                }
+                ExecuteAttack();
+            }
         }
 
         protected override void ExecuteAttack() => TryBeginSkill(nextSkill);
@@ -282,15 +495,23 @@ namespace LightSouls.Combat.Bosses
         {
             VfxFactory.AttachTrail(gameObject,Definition.Accent,.85f,.30f);
             float deadline=Time.time+.48f;
-            while(CanResolve() && Time.time<deadline && _agent.isOnNavMesh)
+            while(CanResolve() && !IsClashStaggered && Time.time<deadline && _agent.isOnNavMesh)
             {
                 Vector3 d=destination-transform.position;d.y=0;
                 if(d.sqrMagnitude<.08f)break;
                 _agent.Move(Vector3.ClampMagnitude(d,24f*Time.deltaTime));
+                ChargeProgressed?.Invoke(this,transform.position,Definition.Radius+.85f);
                 yield return null;
             }
+            if(!IsClashStaggered)
+            {
+                ChargeProgressed?.Invoke(this,transform.position,Definition.Radius+.95f);
+            }
             VfxFactory.ReleaseTrail(gameObject);
-            VfxFactory.SpellImpact(transform.position,2.4f,Definition.Accent,Definition.Element);
+            if(!IsClashStaggered)
+            {
+                VfxFactory.SpellImpact(transform.position,2.4f,Definition.Accent,Definition.Element);
+            }
         }
 
         private void BlinkTo(Vector3 destination)
@@ -342,14 +563,15 @@ namespace LightSouls.Combat.Bosses
 
         public void OpenClashWindow(RuneGlyph glyph, float durationSeconds = 1.25f)
         {
-            if (IsDead || durationSeconds <= 0f || float.IsNaN(durationSeconds) || float.IsInfinity(durationSeconds))
+            float effectiveDuration = EffectiveClashDuration(durationSeconds);
+            if (IsDead || effectiveDuration <= 0f || float.IsNaN(effectiveDuration) || float.IsInfinity(effectiveDuration))
                 return;
             if (clashActive) CloseClashWindow(false);
             clashActive = true;
             clashGlyph = glyph;
-            clashExpiresAt = Time.time + durationSeconds;
-            ClashWindowOpened?.Invoke(this, clashGlyph, durationSeconds);
-            AnyClashWindowOpened?.Invoke(this, clashGlyph, durationSeconds);
+            clashExpiresAt = Time.time + effectiveDuration;
+            ClashWindowOpened?.Invoke(this, clashGlyph, effectiveDuration);
+            AnyClashWindowOpened?.Invoke(this, clashGlyph, effectiveDuration);
         }
 
         private void CloseClashWindow(bool succeeded)
@@ -371,6 +593,10 @@ namespace LightSouls.Combat.Bosses
             float safeStagger = Mathf.Max(0.1f, staggerSeconds);
             clashStaggerUntil = Time.time + safeStagger;
             nextReady = Mathf.Max(nextReady, clashStaggerUntil);
+            if (HasAdaptation && activeAdaptation.WeakToRuneClash)
+            {
+                exposeMultiplier = Mathf.Max(exposeMultiplier, activeAdaptation.WeaknessMultiplier);
+            }
             HealthComponent health = _health != null ? _health : GetComponent<HealthComponent>();
             if (health != null) health.Expose(exposeMultiplier, safeStagger);
             StateChanged?.Invoke(this);
@@ -390,6 +616,7 @@ namespace LightSouls.Combat.Bosses
         {
             ClearWarnings();cast=null;casting=false;activeSkill=-1;activeStage=0;pose=releasePose=0;
             _isAttackingLimbAnim=false;nextReady=Time.time+recovery;approachDeadline=nextReady+2f;
+            NotifyDirectorAttackCompleted();
             StateChanged?.Invoke(this);
         }
 
@@ -410,6 +637,7 @@ namespace LightSouls.Combat.Bosses
 
         protected override void OnDestroy()
         {
+            UnhookAdaptationEvents();
             CloseClashWindow(false);
             RuneClashController.UnregisterBoss(this);
             ClearWarnings();
@@ -417,6 +645,7 @@ namespace LightSouls.Combat.Bosses
         }
         private void OnDisable()
         {
+            UnhookAdaptationEvents();
             CloseClashWindow(false);
             RuneClashController.UnregisterBoss(this);
             if(casting)CancelCast();else ClearWarnings();
