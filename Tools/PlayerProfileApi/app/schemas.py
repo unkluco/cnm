@@ -328,3 +328,150 @@ class TelemetrySummaryResponse(BaseModel):
     bossesDefeated: int
     dailyCompleted: int
     crashBreadcrumbs: int
+
+
+ALLOWED_EPITAPH_CODES = frozenset({
+    "ink_spent",
+    "guardian_fall",
+    "cursed_pact",
+    "ambushed",
+    "abyss_claimed",
+    "last_stand",
+})
+
+ALLOWED_CAUSE_CODES = frozenset({
+    "enemy_swarm",
+    "boss_strike",
+    "hazard_trap",
+    "curse_drain",
+    "void_rift",
+    "unknown",
+})
+
+ALLOWED_GLYPH_IDS = frozenset({
+    "slash",
+    "thrust",
+    "diagonal",
+    "cleave",
+    "lightning",
+    "ring",
+    "crescent",
+    "wave",
+    "flame",
+    "vortex",
+    "ward",
+    "wall",
+})
+
+
+class UploadDailyGhostRequest(BaseModel):
+    """Delta-compressed daily ghost payload (<= 16 KB, strict allow-list)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    score: StrictInt = Field(..., ge=0, le=10_000_000)
+    durationMs: StrictInt = Field(..., ge=1, le=3_600_000)
+    payloadBase64: str = Field(..., min_length=8, max_length=16384)
+
+    @field_validator("payloadBase64")
+    @classmethod
+    def validate_base64_payload(cls, value: str) -> str:
+        import base64
+
+        cleaned = value.strip()
+        try:
+            decoded = base64.b64decode(cleaned, validate=True)
+        except Exception as exc:
+            raise ValueError("payloadBase64 must be valid base64.") from exc
+        if len(decoded) < 24 or len(decoded) > 16384:
+            raise ValueError("Decoded ghost payload must be between 24 and 16384 bytes.")
+        return cleaned
+
+
+class DailyGhostEntryResponse(BaseModel):
+    rank: int
+    seed: int
+    displayName: str
+    score: int
+    durationMs: int
+    payloadBase64: str
+    payloadBytes: int
+    createdAt: str
+    expiresAt: str
+
+
+class UploadDailyGhostResponse(BaseModel):
+    accepted: bool
+    keptInTop: bool
+    seed: int
+    rank: Optional[int] = None
+    totalForSeed: int
+    expiresAt: str
+
+
+class DailyGhostListResponse(BaseModel):
+    seed: int
+    ghosts: list[DailyGhostEntryResponse] = Field(default_factory=list)
+    totalReturned: int
+
+
+class UploadGravestoneRequest(BaseModel):
+    """Anonymous fallen gravestone marker (zero PII, no raw stroke coordinates)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    epitaphCode: str = Field(..., min_length=1, max_length=32)
+    causeCode: str = Field(..., min_length=1, max_length=32)
+    floorDepth: StrictInt = Field(..., ge=1, le=999)
+    roomIndex: StrictInt = Field(..., ge=0, le=256)
+    posX: float = Field(..., ge=-500.0, le=500.0)
+    posZ: float = Field(..., ge=-500.0, le=500.0)
+    dominantGlyph: str = Field(default="slash", min_length=1, max_length=24)
+
+    @field_validator("epitaphCode")
+    @classmethod
+    def validate_epitaph(cls, value: str) -> str:
+        if value not in ALLOWED_EPITAPH_CODES:
+            raise ValueError(f"Unsupported epitaphCode: {value}")
+        return value
+
+    @field_validator("causeCode")
+    @classmethod
+    def validate_cause(cls, value: str) -> str:
+        if value not in ALLOWED_CAUSE_CODES:
+            raise ValueError(f"Unsupported causeCode: {value}")
+        return value
+
+    @field_validator("dominantGlyph")
+    @classmethod
+    def validate_glyph(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in ALLOWED_GLYPH_IDS:
+            raise ValueError(f"Unsupported dominantGlyph: {value}")
+        return cleaned
+
+
+class GravestoneEntryResponse(BaseModel):
+    """Public anonymous gravestone payload (never exposes playerId or username)."""
+
+    gravestoneId: str
+    dungeonId: str
+    epitaphCode: str
+    causeCode: str
+    floorDepth: int
+    roomIndex: int
+    posX: float
+    posZ: float
+    dominantGlyph: str
+    createdAt: str
+
+
+class UploadGravestoneResponse(BaseModel):
+    accepted: bool
+    gravestone: GravestoneEntryResponse
+
+
+class GravestoneListResponse(BaseModel):
+    dungeonId: str
+    gravestones: list[GravestoneEntryResponse] = Field(default_factory=list)
+    totalReturned: int

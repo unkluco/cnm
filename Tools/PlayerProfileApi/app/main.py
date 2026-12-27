@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import base64
 import json
+import re
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
@@ -21,10 +23,14 @@ from app.logging_utils import configure_logging
 from app.rate_limit import LoginRateLimiter
 from app.replay import MAX_PAYLOAD_BYTES, _is_valid_utc_day, verify_daily_replay
 from app.schemas import (
+    DailyGhostEntryResponse,
+    DailyGhostListResponse,
     DailyLeaderboardEntryResponse,
     DailyLeaderboardResponse,
     ErrorDetail,
     ErrorResponse,
+    GravestoneEntryResponse,
+    GravestoneListResponse,
     HealthResponse,
     LoginRequest,
     LoginResponse,
@@ -45,6 +51,10 @@ from app.schemas import (
     UpdatePlayerProgressionRequest,
     UpdatePlayerSaveRequest,
     UpdateStatsRequest,
+    UploadDailyGhostRequest,
+    UploadDailyGhostResponse,
+    UploadGravestoneRequest,
+    UploadGravestoneResponse,
     VerifyDailyReplayRequest,
     VerifyDailyReplayResponse,
 )
@@ -60,28 +70,38 @@ from app.security import (
 
 APP_VERSION = "1.0.0"
 
-_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/", "/v1/me/", "/v1/telemetry/")
+_NO_CACHE_PREFIXES = ("/auth/", "/me/", "/v1/daily/", "/v1/me/", "/v1/telemetry/", "/v1/ghosts/", "/v1/gravestones/")
 _MAX_TELEMETRY_BYTES = 32768
+_MAX_GHOST_WIRE_BYTES = 16384
+_MAX_GRAVESTONE_WIRE_BYTES = 2048
+_DUNGEON_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,48}$")
 _FORBIDDEN_TELEMETRY_KEYS = frozenset({
     "points", "strokes", "rawstroke", "rawstrokes",
     "email", "password", "passwd", "token", "accesstoken", "jwt", "secret",
 })
+_FORBIDDEN_SOCIAL_KEYS = _FORBIDDEN_TELEMETRY_KEYS | frozenset({
+    "ip", "ipaddress", "phone", "address", "username", "playername", "rawpoints",
+})
 
 
-def _contains_forbidden_telemetry_key(obj) -> Optional[str]:
+def _contains_forbidden_key(obj, forbidden_keys) -> Optional[str]:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if isinstance(k, str) and k.strip().lower() in _FORBIDDEN_TELEMETRY_KEYS:
+            if isinstance(k, str) and k.strip().lower() in forbidden_keys:
                 return k
-            found = _contains_forbidden_telemetry_key(v)
+            found = _contains_forbidden_key(v, forbidden_keys)
             if found is not None:
                 return found
     elif isinstance(obj, list):
         for item in obj:
-            found = _contains_forbidden_telemetry_key(item)
+            found = _contains_forbidden_key(item, forbidden_keys)
             if found is not None:
                 return found
     return None
+
+
+def _contains_forbidden_telemetry_key(obj) -> Optional[str]:
+    return _contains_forbidden_key(obj, _FORBIDDEN_TELEMETRY_KEYS)
 
 
 class SecurityHeadersMiddleware:
@@ -127,12 +147,14 @@ class AppStateContainer:
         db: PlayerDatabase,
         adafruit: AdafruitIOClient,
         rate_limiter: LoginRateLimiter,
+        social_rate_limiter: LoginRateLimiter,
         logger,
     ) -> None:
         self.settings = settings
         self.db = db
         self.adafruit = adafruit
         self.rate_limiter = rate_limiter
+        self.social_rate_limiter = social_rate_limiter
         self.logger = logger
 
 
@@ -154,6 +176,7 @@ def create_app(
     custom_settings: Optional[Settings] = None,
     custom_adafruit: Optional[AdafruitIOClient] = None,
     custom_rate_limiter: Optional[LoginRateLimiter] = None,
+    custom_social_rate_limiter: Optional[LoginRateLimiter] = None,
 ) -> FastAPI:
     """Khởi tạo ứng dụng FastAPI (hỗ trợ inject cấu hình/transport khi test)."""
     settings = custom_settings or get_settings()
@@ -175,12 +198,17 @@ def create_app(
         max_attempts=settings.login_rate_limit_max_attempts,
         window_seconds=settings.login_rate_limit_window_seconds,
     )
+    social_rate_limiter = custom_social_rate_limiter or LoginRateLimiter(
+        max_attempts=30,
+        window_seconds=60,
+    )
 
     state = AppStateContainer(
         settings=settings,
         db=db,
         adafruit=adafruit,
         rate_limiter=rate_limiter,
+        social_rate_limiter=social_rate_limiter,
         logger=logger,
     )
 
@@ -827,6 +855,214 @@ def create_app(
     ) -> TelemetrySummaryResponse:
         summary = container.db.get_telemetry_summary(days=days)
         return TelemetrySummaryResponse(**summary)
+
+    def _enforce_social_write_rate(player_id: str, request: Request, container: AppStateContainer) -> None:
+        client_host = request.client.host if request.client else "unknown"
+        key = f"social:{player_id}:{client_host}"
+        allowed, retry_after = container.social_rate_limiter.check_allowed(key)
+        if not allowed:
+            _raise_api_error(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "SOCIAL_RATE_LIMITED",
+                "Too many async social uploads. Please try again later.",
+                retryable=True,
+                headers={"Retry-After": str(retry_after)},
+            )
+        container.social_rate_limiter.record_failure(key)
+
+    async def _read_social_json_body(request: Request, max_bytes: int, error_prefix: str) -> dict:
+        raw_body = await request.body()
+        if len(raw_body) > max_bytes:
+            _raise_api_error(
+                status_code=413,
+                code=f"{error_prefix}_PAYLOAD_TOO_LARGE",
+                message=f"Payload exceeds {max_bytes} bytes.",
+                retryable=False,
+            )
+        try:
+            raw_payload = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code=f"INVALID_{error_prefix}_JSON",
+                message="Request body must be valid UTF-8 JSON.",
+                retryable=False,
+            )
+        if not isinstance(raw_payload, dict):
+            _raise_api_error(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                code=f"INVALID_{error_prefix}_JSON",
+                message="Request JSON must be an object.",
+                retryable=False,
+            )
+        forbidden = _contains_forbidden_key(raw_payload, _FORBIDDEN_SOCIAL_KEYS)
+        if forbidden is not None:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code=f"{error_prefix}_PII_REJECTED",
+                message=f"Forbidden field rejected for privacy: {forbidden}.",
+                retryable=False,
+            )
+        return raw_payload
+
+    @app.post("/v1/ghosts/daily/{seed}", response_model=UploadDailyGhostResponse, tags=["Social"])
+    async def upload_daily_ghost(
+        seed: int,
+        request: Request,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> UploadDailyGhostResponse:
+        if seed <= 0 or seed > 2_147_483_647:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_SEED",
+                message="Seed must be a positive 31-bit integer.",
+                retryable=False,
+            )
+        _enforce_social_write_rate(player.player_id, request, container)
+        raw_payload = await _read_social_json_body(request, _MAX_GHOST_WIRE_BYTES, "GHOST")
+        try:
+            validated = UploadDailyGhostRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_GHOST_SCHEMA",
+                message=f"Invalid ghost payload: {exc.error_count()} validation error(s).",
+                retryable=False,
+            )
+
+        payload_bytes = len(base64.b64decode(validated.payloadBase64, validate=True))
+        saved = container.db.upsert_daily_ghost(
+            seed=seed,
+            player_id=player.player_id,
+            display_name=player.display_name,
+            score=validated.score,
+            duration_ms=validated.durationMs,
+            payload_b64=validated.payloadBase64,
+            payload_bytes=payload_bytes,
+        )
+        return UploadDailyGhostResponse(
+            accepted=saved.accepted,
+            keptInTop=saved.kept_in_top,
+            seed=saved.seed,
+            rank=saved.rank,
+            totalForSeed=saved.total_for_seed,
+            expiresAt=saved.expires_at,
+        )
+
+    @app.get("/v1/ghosts/daily/{seed}", response_model=DailyGhostListResponse, tags=["Social"])
+    async def list_daily_ghosts(
+        seed: int,
+        limit: int = Query(default=5, ge=1, le=5),
+        container: AppStateContainer = Depends(get_container),
+    ) -> DailyGhostListResponse:
+        if seed <= 0 or seed > 2_147_483_647:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_SEED",
+                message="Seed must be a positive 31-bit integer.",
+                retryable=False,
+            )
+        rows = container.db.get_daily_ghosts(seed=seed, limit=limit)
+        ghosts = [
+            DailyGhostEntryResponse(
+                rank=idx + 1,
+                seed=row.seed,
+                displayName=row.display_name,
+                score=row.score,
+                durationMs=row.duration_ms,
+                payloadBase64=row.payload_b64,
+                payloadBytes=row.payload_bytes,
+                createdAt=row.created_at,
+                expiresAt=row.expires_at,
+            )
+            for idx, row in enumerate(rows)
+        ]
+        return DailyGhostListResponse(seed=seed, ghosts=ghosts, totalReturned=len(ghosts))
+
+    @app.post("/v1/gravestones/dungeon/{dungeon_id}", response_model=UploadGravestoneResponse, tags=["Social"])
+    async def upload_gravestone(
+        dungeon_id: str,
+        request: Request,
+        player: PlayerRecord = Depends(get_current_player),
+        container: AppStateContainer = Depends(get_container),
+    ) -> UploadGravestoneResponse:
+        if not _DUNGEON_ID_RE.match(dungeon_id):
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_DUNGEON_ID",
+                message="dungeon_id must match ^[a-zA-Z0-9_.-]{1,48}$.",
+                retryable=False,
+            )
+        _enforce_social_write_rate(player.player_id, request, container)
+        raw_payload = await _read_social_json_body(request, _MAX_GRAVESTONE_WIRE_BYTES, "GRAVESTONE")
+        try:
+            validated = UploadGravestoneRequest.model_validate(raw_payload)
+        except ValidationError as exc:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_GRAVESTONE_SCHEMA",
+                message=f"Invalid gravestone payload: {exc.error_count()} validation error(s).",
+                retryable=False,
+            )
+
+        saved = container.db.insert_gravestone(
+            dungeon_id=dungeon_id,
+            player_id=player.player_id,
+            epitaph_code=validated.epitaphCode,
+            cause_code=validated.causeCode,
+            floor_depth=validated.floorDepth,
+            room_index=validated.roomIndex,
+            pos_x=validated.posX,
+            pos_z=validated.posZ,
+            dominant_glyph=validated.dominantGlyph,
+        )
+        return UploadGravestoneResponse(
+            accepted=True,
+            gravestone=GravestoneEntryResponse(
+                gravestoneId=str(saved.gravestone_id),
+                dungeonId=saved.dungeon_id,
+                epitaphCode=saved.epitaph_code,
+                causeCode=saved.cause_code,
+                floorDepth=saved.floor_depth,
+                roomIndex=saved.room_index,
+                posX=saved.pos_x,
+                posZ=saved.pos_z,
+                dominantGlyph=saved.dominant_glyph,
+                createdAt=saved.created_at,
+            ),
+        )
+
+    @app.get("/v1/gravestones/dungeon/{dungeon_id}", response_model=GravestoneListResponse, tags=["Social"])
+    async def list_dungeon_gravestones(
+        dungeon_id: str,
+        limit: int = Query(default=3, ge=1, le=3),
+        container: AppStateContainer = Depends(get_container),
+    ) -> GravestoneListResponse:
+        if not _DUNGEON_ID_RE.match(dungeon_id):
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="INVALID_DUNGEON_ID",
+                message="dungeon_id must match ^[a-zA-Z0-9_.-]{1,48}$.",
+                retryable=False,
+            )
+        rows = container.db.get_random_gravestones(dungeon_id=dungeon_id, limit=limit)
+        items = [
+            GravestoneEntryResponse(
+                gravestoneId=str(row.gravestone_id),
+                dungeonId=row.dungeon_id,
+                epitaphCode=row.epitaph_code,
+                causeCode=row.cause_code,
+                floorDepth=row.floor_depth,
+                roomIndex=row.room_index,
+                posX=row.pos_x,
+                posZ=row.pos_z,
+                dominantGlyph=row.dominant_glyph,
+                createdAt=row.created_at,
+            )
+            for row in rows
+        ]
+        return GravestoneListResponse(dungeonId=dungeon_id, gravestones=items, totalReturned=len(items))
 
     return app
 

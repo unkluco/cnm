@@ -89,6 +89,44 @@ class PlayerRecord:
 
 
 @dataclass(frozen=True)
+class DailyGhostRecord:
+    seed: int
+    player_id: str
+    display_name: str
+    score: int
+    duration_ms: int
+    payload_b64: str
+    payload_bytes: int
+    created_at: str
+    expires_at: str
+
+
+@dataclass(frozen=True)
+class DailyGhostSaveResult:
+    seed: int
+    accepted: bool
+    kept_in_top: bool
+    rank: Optional[int]
+    total_for_seed: int
+    expires_at: str
+
+
+@dataclass(frozen=True)
+class FallenGravestoneRecord:
+    gravestone_id: int
+    dungeon_id: str
+    epitaph_code: str
+    cause_code: str
+    floor_depth: int
+    room_index: int
+    pos_x: float
+    pos_z: float
+    dominant_glyph: str
+    created_at: str
+    expires_at: str
+
+
+@dataclass(frozen=True)
 class PlayerSaveRecord:
     """Bản lưu trạng thái xu, túi đồ và nguyên liệu của người chơi trong SQLite."""
 
@@ -251,6 +289,67 @@ class PlayerDatabase:
                 ON telemetry_events (received_at, event_type);
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_ghosts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    seed INTEGER NOT NULL,
+                    player_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    score INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    payload_b64 TEXT NOT NULL,
+                    payload_bytes INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    UNIQUE(seed, player_id),
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_daily_ghosts_rank
+                ON daily_ghosts (seed, score DESC, duration_ms ASC, created_at ASC);
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_daily_ghosts_expires
+                ON daily_ghosts (expires_at);
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fallen_gravestones (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dungeon_id TEXT NOT NULL,
+                    player_id TEXT NOT NULL,
+                    epitaph_code TEXT NOT NULL,
+                    cause_code TEXT NOT NULL,
+                    floor_depth INTEGER NOT NULL,
+                    room_index INTEGER NOT NULL,
+                    pos_x REAL NOT NULL,
+                    pos_z REAL NOT NULL,
+                    dominant_glyph TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gravestones_dungeon_recent
+                ON fallen_gravestones (dungeon_id, created_at DESC, id DESC);
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gravestones_expires
+                ON fallen_gravestones (expires_at);
+                """
+            )
             conn.commit()
 
     def create_player(
@@ -304,6 +403,67 @@ class PlayerDatabase:
                 """
                 CREATE INDEX IF NOT EXISTS idx_telemetry_received_at
                 ON telemetry_events (received_at, event_type);
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_ghosts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    seed INTEGER NOT NULL,
+                    player_id TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    score INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    payload_b64 TEXT NOT NULL,
+                    payload_bytes INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    UNIQUE(seed, player_id),
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_daily_ghosts_rank
+                ON daily_ghosts (seed, score DESC, duration_ms ASC, created_at ASC);
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_daily_ghosts_expires
+                ON daily_ghosts (expires_at);
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS fallen_gravestones (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dungeon_id TEXT NOT NULL,
+                    player_id TEXT NOT NULL,
+                    epitaph_code TEXT NOT NULL,
+                    cause_code TEXT NOT NULL,
+                    floor_depth INTEGER NOT NULL,
+                    room_index INTEGER NOT NULL,
+                    pos_x REAL NOT NULL,
+                    pos_z REAL NOT NULL,
+                    dominant_glyph TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gravestones_dungeon_recent
+                ON fallen_gravestones (dungeon_id, created_at DESC, id DESC);
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_gravestones_expires
+                ON fallen_gravestones (expires_at);
                 """
             )
             conn.commit()
@@ -824,6 +984,251 @@ class PlayerDatabase:
             "dailyCompleted": int(totals_row["daily_completed"] or 0),
             "crashBreadcrumbs": int(totals_row["crash_breadcrumbs"] or 0),
         }
+
+    def upsert_daily_ghost(
+        self,
+        seed: int,
+        player_id: str,
+        display_name: str,
+        score: int,
+        duration_ms: int,
+        payload_b64: str,
+        payload_bytes: int,
+        ttl_seconds: int = 604800,
+        max_per_seed: int = 5,
+        now_utc: Optional[datetime] = None,
+    ) -> DailyGhostSaveResult:
+        """Atomically store a daily ghost, prune expired rows, and retain only top max_per_seed."""
+        now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        expires_iso = (now + timedelta(seconds=max(60, int(ttl_seconds)))).isoformat()
+        safe_seed = int(seed)
+        safe_score = max(0, int(score))
+        safe_duration = max(1, int(duration_ms))
+        safe_cap = max(1, min(5, int(max_per_seed)))
+
+        def _write(conn: sqlite3.Connection) -> DailyGhostSaveResult:
+            conn.execute("DELETE FROM daily_ghosts WHERE expires_at <= ?;", (now_iso,))
+            conn.execute(
+                """
+                INSERT INTO daily_ghosts (
+                    seed, player_id, display_name, score, duration_ms,
+                    payload_b64, payload_bytes, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(seed, player_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    score = excluded.score,
+                    duration_ms = excluded.duration_ms,
+                    payload_b64 = excluded.payload_b64,
+                    payload_bytes = excluded.payload_bytes,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at
+                WHERE excluded.score > daily_ghosts.score
+                    OR (excluded.score = daily_ghosts.score AND excluded.duration_ms < daily_ghosts.duration_ms);
+                """,
+                (
+                    safe_seed,
+                    player_id,
+                    display_name,
+                    safe_score,
+                    safe_duration,
+                    payload_b64,
+                    int(payload_bytes),
+                    now_iso,
+                    expires_iso,
+                ),
+            )
+            ranked_rows = conn.execute(
+                """
+                SELECT id, player_id, expires_at
+                FROM daily_ghosts
+                WHERE seed = ?
+                ORDER BY score DESC, duration_ms ASC, created_at ASC, id ASC;
+                """,
+                (safe_seed,),
+            ).fetchall()
+
+            keep_ids = [row["id"] for row in ranked_rows[:safe_cap]]
+            drop_ids = [row["id"] for row in ranked_rows[safe_cap:]]
+            if drop_ids:
+                placeholders = ",".join("?" for _ in drop_ids)
+                conn.execute(f"DELETE FROM daily_ghosts WHERE id IN ({placeholders});", drop_ids)
+
+            rank: Optional[int] = None
+            kept_expires = expires_iso
+            for idx, row in enumerate(ranked_rows[:safe_cap]):
+                if row["player_id"] == player_id:
+                    rank = idx + 1
+                    kept_expires = row["expires_at"]
+                    break
+
+            return DailyGhostSaveResult(
+                seed=safe_seed,
+                accepted=True,
+                kept_in_top=rank is not None,
+                rank=rank,
+                total_for_seed=len(keep_ids),
+                expires_at=kept_expires,
+            )
+
+        return self._run_write_tx(_write)
+
+    def get_daily_ghosts(
+        self,
+        seed: int,
+        limit: int = 5,
+        now_utc: Optional[datetime] = None,
+    ) -> list[DailyGhostRecord]:
+        now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        safe_limit = max(1, min(5, int(limit)))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT seed, player_id, display_name, score, duration_ms,
+                       payload_b64, payload_bytes, created_at, expires_at
+                FROM daily_ghosts
+                WHERE seed = ? AND expires_at > ?
+                ORDER BY score DESC, duration_ms ASC, created_at ASC, id ASC
+                LIMIT ?;
+                """,
+                (int(seed), now_iso, safe_limit),
+            ).fetchall()
+        return [
+            DailyGhostRecord(
+                seed=int(row["seed"]),
+                player_id=row["player_id"],
+                display_name=row["display_name"],
+                score=int(row["score"]),
+                duration_ms=int(row["duration_ms"]),
+                payload_b64=row["payload_b64"],
+                payload_bytes=int(row["payload_bytes"]),
+                created_at=row["created_at"],
+                expires_at=row["expires_at"],
+            )
+            for row in rows
+        ]
+
+    def insert_gravestone(
+        self,
+        dungeon_id: str,
+        player_id: str,
+        epitaph_code: str,
+        cause_code: str,
+        floor_depth: int,
+        room_index: int,
+        pos_x: float,
+        pos_z: float,
+        dominant_glyph: str,
+        ttl_seconds: int = 259200,
+        max_per_dungeon: int = 100,
+        now_utc: Optional[datetime] = None,
+    ) -> FallenGravestoneRecord:
+        now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        expires_iso = (now + timedelta(seconds=max(60, int(ttl_seconds)))).isoformat()
+        safe_cap = max(3, min(200, int(max_per_dungeon)))
+
+        def _write(conn: sqlite3.Connection) -> FallenGravestoneRecord:
+            conn.execute("DELETE FROM fallen_gravestones WHERE expires_at <= ?;", (now_iso,))
+            cursor = conn.execute(
+                """
+                INSERT INTO fallen_gravestones (
+                    dungeon_id, player_id, epitaph_code, cause_code,
+                    floor_depth, room_index, pos_x, pos_z, dominant_glyph,
+                    created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    dungeon_id,
+                    player_id,
+                    epitaph_code,
+                    cause_code,
+                    int(floor_depth),
+                    int(room_index),
+                    float(pos_x),
+                    float(pos_z),
+                    dominant_glyph,
+                    now_iso,
+                    expires_iso,
+                ),
+            )
+            new_id = int(cursor.lastrowid)
+            old_rows = conn.execute(
+                """
+                SELECT id
+                FROM fallen_gravestones
+                WHERE dungeon_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT -1 OFFSET ?;
+                """,
+                (dungeon_id, safe_cap),
+            ).fetchall()
+            if old_rows:
+                drop_ids = [r["id"] for r in old_rows]
+                placeholders = ",".join("?" for _ in drop_ids)
+                conn.execute(f"DELETE FROM fallen_gravestones WHERE id IN ({placeholders});", drop_ids)
+
+            return FallenGravestoneRecord(
+                gravestone_id=new_id,
+                dungeon_id=dungeon_id,
+                epitaph_code=epitaph_code,
+                cause_code=cause_code,
+                floor_depth=int(floor_depth),
+                room_index=int(room_index),
+                pos_x=float(pos_x),
+                pos_z=float(pos_z),
+                dominant_glyph=dominant_glyph,
+                created_at=now_iso,
+                expires_at=expires_iso,
+            )
+
+        return self._run_write_tx(_write)
+
+    def get_random_gravestones(
+        self,
+        dungeon_id: str,
+        limit: int = 3,
+        recent_window: int = 30,
+        now_utc: Optional[datetime] = None,
+    ) -> list[FallenGravestoneRecord]:
+        now = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        safe_limit = max(1, min(3, int(limit)))
+        safe_window = max(safe_limit, min(100, int(recent_window)))
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, dungeon_id, epitaph_code, cause_code,
+                       floor_depth, room_index, pos_x, pos_z, dominant_glyph,
+                       created_at, expires_at
+                FROM fallen_gravestones
+                WHERE dungeon_id = ? AND expires_at > ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?;
+                """,
+                (dungeon_id, now_iso, safe_window),
+            ).fetchall()
+
+        picked = random.sample(rows, min(len(rows), safe_limit)) if rows else []
+        return [
+            FallenGravestoneRecord(
+                gravestone_id=int(row["id"]),
+                dungeon_id=row["dungeon_id"],
+                epitaph_code=row["epitaph_code"],
+                cause_code=row["cause_code"],
+                floor_depth=int(row["floor_depth"]),
+                room_index=int(row["room_index"]),
+                pos_x=float(row["pos_x"]),
+                pos_z=float(row["pos_z"]),
+                dominant_glyph=row["dominant_glyph"],
+                created_at=row["created_at"],
+                expires_at=row["expires_at"],
+            )
+            for row in picked
+        ]
 
     @staticmethod
     def _compute_daily_rank(

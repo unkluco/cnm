@@ -62,6 +62,18 @@ namespace LightSouls.Replay.Tests
 
             public Task<ApiResult<TelemetryBatchResponseDto>> PostTelemetryBatchAsync(string accessToken, TelemetryBatchRequestDto batch)
                 => Task.FromResult(ApiResult<TelemetryBatchResponseDto>.Ok(200, new TelemetryBatchResponseDto()));
+
+            public Task<ApiResult<DailyGhostUploadResponseDto>> UploadDailyGhostAsync(string accessToken, int seed, DailyGhostUploadRequestDto request)
+                => Task.FromResult(ApiResult<DailyGhostUploadResponseDto>.Ok(200, new DailyGhostUploadResponseDto { accepted = true, seed = seed }));
+
+            public Task<ApiResult<DailyGhostListResponseDto>> GetDailyGhostsAsync(int seed, int limit = 5)
+                => Task.FromResult(ApiResult<DailyGhostListResponseDto>.Ok(200, new DailyGhostListResponseDto { seed = seed }));
+
+            public Task<ApiResult<GravestoneUploadResponseDto>> UploadGravestoneAsync(string accessToken, string dungeonId, GravestoneUploadRequestDto request)
+                => Task.FromResult(ApiResult<GravestoneUploadResponseDto>.Ok(200, new GravestoneUploadResponseDto { accepted = true }));
+
+            public Task<ApiResult<GravestoneListResponseDto>> GetDungeonGravestonesAsync(string dungeonId, int limit = 3)
+                => Task.FromResult(ApiResult<GravestoneListResponseDto>.Ok(200, new GravestoneListResponseDto { dungeonId = dungeonId ?? string.Empty }));
         }
 
         [SetUp]
@@ -105,7 +117,7 @@ namespace LightSouls.Replay.Tests
             var queue = new DailySubmissionQueue(_queuePath);
             _controller = new DailyRunSessionController(api, queue, utcClock: () => fixedUtc);
 
-            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "valid-token", fixedUtc.AddHours(1));
+            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "valid-token", DateTime.UtcNow.AddHours(1));
             RecordSampleRun(_controller);
 
             DailyRunCompletionResult result = await _controller.CompleteAndSubmitAsync(20, true);
@@ -135,7 +147,7 @@ namespace LightSouls.Replay.Tests
             Assert.AreEqual(0, api.SubmitCalls);
             Assert.AreEqual(1, queue.Count);
 
-            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "relogin-token", fixedUtc.AddHours(1));
+            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "relogin-token", DateTime.UtcNow.AddHours(1));
 
             int waitedMs = 0;
             while (queue.Count > 0 && waitedMs < 2000)
@@ -163,7 +175,7 @@ namespace LightSouls.Replay.Tests
             var queue = new DailySubmissionQueue(_queuePath);
             _controller = new DailyRunSessionController(api, queue, utcClock: () => now, autoFlushOnLogin: false);
 
-            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "tok", now.AddHours(1));
+            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "tok", DateTime.UtcNow.AddHours(1));
             RecordSampleRun(_controller);
 
             DailyRunCompletionResult result = await _controller.CompleteAndSubmitAsync(20, true);
@@ -190,7 +202,7 @@ namespace LightSouls.Replay.Tests
             var queue = new DailySubmissionQueue(_queuePath);
             _controller = new DailyRunSessionController(api, queue, utcClock: () => now, autoFlushOnLogin: false);
 
-            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "tok", now.AddHours(1));
+            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "tok", DateTime.UtcNow.AddHours(1));
             RecordSampleRun(_controller);
 
             DailyRunCompletionResult result = await _controller.CompleteAndSubmitAsync(20, true);

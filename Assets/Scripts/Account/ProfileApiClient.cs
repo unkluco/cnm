@@ -97,6 +97,64 @@ namespace LightSouls.Account
             return SendJsonAsync<TelemetryBatchResponseDto>("POST", "/v1/telemetry/events", JsonUtility.ToJson(batch), accessToken);
         }
 
+        public Task<ApiResult<DailyGhostUploadResponseDto>> UploadDailyGhostAsync(string accessToken, int seed, DailyGhostUploadRequestDto request)
+        {
+            if (seed <= 0)
+            {
+                return Task.FromResult(ApiResult<DailyGhostUploadResponseDto>.Fail(422, "INVALID_SEED", "Seed must be positive.", false));
+            }
+            if (request == null || string.IsNullOrWhiteSpace(request.payloadBase64))
+            {
+                return Task.FromResult(ApiResult<DailyGhostUploadResponseDto>.Fail(422, "EMPTY_GHOST", "Ghost payload is empty.", false));
+            }
+
+            string body = JsonUtility.ToJson(request);
+            if (Encoding.UTF8.GetByteCount(body) > 16384)
+            {
+                return Task.FromResult(ApiResult<DailyGhostUploadResponseDto>.Fail(413, "GHOST_PAYLOAD_TOO_LARGE", "Ghost payload exceeds 16384 bytes.", false));
+            }
+
+            return SendJsonAsync<DailyGhostUploadResponseDto>("POST", $"/v1/ghosts/daily/{seed}", body, accessToken);
+        }
+
+        public Task<ApiResult<DailyGhostListResponseDto>> GetDailyGhostsAsync(int seed, int limit = 5)
+        {
+            if (seed <= 0)
+            {
+                return Task.FromResult(ApiResult<DailyGhostListResponseDto>.Fail(422, "INVALID_SEED", "Seed must be positive.", false));
+            }
+
+            int clampedLimit = Mathf.Clamp(limit, 1, 5);
+            return SendJsonAsync<DailyGhostListResponseDto>("GET", $"/v1/ghosts/daily/{seed}?limit={clampedLimit}", null, null);
+        }
+
+        public Task<ApiResult<GravestoneUploadResponseDto>> UploadGravestoneAsync(string accessToken, string dungeonId, GravestoneUploadRequestDto request)
+        {
+            if (string.IsNullOrWhiteSpace(dungeonId))
+            {
+                return Task.FromResult(ApiResult<GravestoneUploadResponseDto>.Fail(422, "INVALID_DUNGEON_ID", "dungeonId is required.", false));
+            }
+            if (request == null)
+            {
+                return Task.FromResult(ApiResult<GravestoneUploadResponseDto>.Fail(422, "EMPTY_GRAVESTONE", "Gravestone request is null.", false));
+            }
+
+            string safeId = Uri.EscapeDataString(dungeonId.Trim());
+            return SendJsonAsync<GravestoneUploadResponseDto>("POST", $"/v1/gravestones/dungeon/{safeId}", JsonUtility.ToJson(request), accessToken);
+        }
+
+        public Task<ApiResult<GravestoneListResponseDto>> GetDungeonGravestonesAsync(string dungeonId, int limit = 3)
+        {
+            if (string.IsNullOrWhiteSpace(dungeonId))
+            {
+                return Task.FromResult(ApiResult<GravestoneListResponseDto>.Fail(422, "INVALID_DUNGEON_ID", "dungeonId is required.", false));
+            }
+
+            string safeId = Uri.EscapeDataString(dungeonId.Trim());
+            int clampedLimit = Mathf.Clamp(limit, 1, 3);
+            return SendJsonAsync<GravestoneListResponseDto>("GET", $"/v1/gravestones/dungeon/{safeId}?limit={clampedLimit}", null, null);
+        }
+
         private async Task<ApiResult<T>> SendJsonAsync<T>(string method, string path, string jsonBody, string accessToken)
         {
             if (config == null)
