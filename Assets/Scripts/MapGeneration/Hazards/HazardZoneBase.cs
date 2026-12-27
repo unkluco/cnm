@@ -19,12 +19,59 @@ namespace LightSouls.MapGeneration.Hazards
 
         protected readonly HashSet<Collider> trackedColliders = new HashSet<Collider>();
 
+        protected virtual TerrainReactionKind ReactionKind => TerrainReactionKind.None;
+
+        private TerrainReactionKind ResolveReactionKind()
+        {
+            TerrainReactionKind kind = ReactionKind;
+            if (kind != TerrainReactionKind.None)
+            {
+                return kind;
+            }
+
+            return GetType().Name switch
+            {
+                "LavaHazardZone" => TerrainReactionKind.Lava,
+                "SpikeTrapHazard" => TerrainReactionKind.Spike,
+                _ => TerrainReactionKind.None
+            };
+        }
+
+        protected void RegisterTerrainReactionZone()
+        {
+            TerrainReactionKind kind = ResolveReactionKind();
+            if (kind == TerrainReactionKind.None)
+            {
+                return;
+            }
+
+            Collider col = GetComponent<Collider>();
+            if (col != null && col.enabled)
+            {
+                TerrainReactionRegistry.Register(GetEntityId().GetHashCode(), kind, col.bounds);
+            }
+            else
+            {
+                TerrainReactionRegistry.Unregister(GetEntityId().GetHashCode());
+            }
+        }
+
         protected virtual void Awake()
         {
             if (autoConfigurePhysics)
             {
                 EnsureHazardPhysicsSetup();
             }
+        }
+
+        protected virtual void OnEnable()
+        {
+            RegisterTerrainReactionZone();
+        }
+
+        protected virtual void Start()
+        {
+            RegisterTerrainReactionZone();
         }
 
         protected virtual void Reset()
@@ -76,11 +123,13 @@ namespace LightSouls.MapGeneration.Hazards
 
         protected virtual void OnDisable()
         {
+            TerrainReactionRegistry.Unregister(GetEntityId().GetHashCode());
             CleanupAllTracked();
         }
 
         protected virtual void OnDestroy()
         {
+            TerrainReactionRegistry.Unregister(GetEntityId().GetHashCode());
             CleanupAllTracked();
         }
 
