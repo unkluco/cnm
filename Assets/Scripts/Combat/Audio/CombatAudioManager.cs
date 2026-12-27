@@ -25,9 +25,11 @@ namespace LightSouls.Combat.Audio
         private ProceduralSoundBank _bank;
         private AudioSource _ambientSource;
         private AudioSource _combatSource;
+        private AudioLowPassFilter _lowPassFilter;
         private bool _initialized;
         private bool _combatMusicActive;
         private float _combatBlend;
+        private float _lowPassCutoff = 22000f;
         private uint _pitchRng = 0x517CC1B7u;
 
         public static CombatAudioManager ActiveInstance { get; private set; }
@@ -38,6 +40,9 @@ namespace LightSouls.Combat.Audio
         public int TotalDroppedCount { get; private set; }
         public bool IsCombatMusicActive => _combatMusicActive;
         public float CombatMusicBlend => _combatBlend;
+        public float CurrentLowPassCutoff => _lowPassCutoff;
+        public bool ExternalMusicDirectorActive { get; set; }
+        public float EffectiveMusicBaseGain => ComputeChannelVolume(GameSettings.MasterVolume, GameSettings.MusicVolume, BaseMusicGain);
         public int CachedClipCount => _bank != null ? _bank.ActiveClipCount : 0;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
@@ -121,6 +126,13 @@ namespace LightSouls.Combat.Audio
             _combatSource.spatialBlend = 0f;
             _combatSource.clip = _bank.GetOrCreateClip(SoundCueId.MusicCombat);
 
+            _lowPassFilter = GetComponent<AudioLowPassFilter>();
+            if (_lowPassFilter == null)
+            {
+                _lowPassFilter = gameObject.AddComponent<AudioLowPassFilter>();
+            }
+            _lowPassFilter.cutoffFrequency = _lowPassCutoff;
+
             ApplyVolumeSettings();
             if (Application.isPlaying)
             {
@@ -137,7 +149,33 @@ namespace LightSouls.Combat.Audio
             return m * c * s;
         }
 
+        public void SetLowPassCutoff(float cutoffHz)
+        {
+            if (float.IsNaN(cutoffHz) || float.IsInfinity(cutoffHz))
+            {
+                return;
+            }
+            _lowPassCutoff = Mathf.Clamp(cutoffHz, 400f, 22000f);
+            if (_lowPassFilter != null)
+            {
+                _lowPassFilter.cutoffFrequency = _lowPassCutoff;
+            }
+        }
+
         public bool PlayCue(SoundCueId cue, float volumeScale = 1f, float? explicitTime = null)
+        {
+            return PlayCueInternal(cue, volumeScale, null, explicitTime);
+        }
+
+        public bool PlayCueWithPitch(SoundCueId cue, float volumeScale, float pitchMultiplier, float? explicitTime = null)
+        {
+            float clampedPitch = (float.IsNaN(pitchMultiplier) || float.IsInfinity(pitchMultiplier))
+                ? 1f
+                : Mathf.Clamp(pitchMultiplier, 0.5f, 2.0f);
+            return PlayCueInternal(cue, volumeScale, clampedPitch, explicitTime);
+        }
+
+        private bool PlayCueInternal(SoundCueId cue, float volumeScale, float? pitchOverride, float? explicitTime)
         {
             EnsureInitialized();
 
@@ -190,7 +228,9 @@ namespace LightSouls.Combat.Audio
             {
                 source.Stop();
                 source.clip = clip;
-                source.pitch = spec.PitchJitter ? NextPitchJitter() : 1f;
+                source.pitch = pitchOverride.HasValue
+                    ? pitchOverride.Value
+                    : (spec.PitchJitter ? NextPitchJitter() : 1f);
                 source.volume = ComputeChannelVolume(GameSettings.MasterVolume, GameSettings.SfxVolume, volumeScale);
                 source.Play();
             }
@@ -223,15 +263,15 @@ namespace LightSouls.Combat.Audio
                 return;
             }
 
-            float musicBase = ComputeChannelVolume(GameSettings.MasterVolume, GameSettings.MusicVolume, BaseMusicGain);
+            float musicBase = EffectiveMusicBaseGain;
             float angle = _combatBlend * Mathf.PI * 0.5f;
             if (_ambientSource != null)
             {
-                _ambientSource.volume = musicBase * Mathf.Cos(angle);
+                _ambientSource.volume = ExternalMusicDirectorActive ? 0f : musicBase * Mathf.Cos(angle);
             }
             if (_combatSource != null)
             {
-                _combatSource.volume = musicBase * Mathf.Sin(angle);
+                _combatSource.volume = ExternalMusicDirectorActive ? 0f : musicBase * Mathf.Sin(angle);
             }
         }
 
