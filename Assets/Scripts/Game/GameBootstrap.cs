@@ -7,6 +7,8 @@ using LightSouls.Combat.UI;
 using LightSouls.Combat.Effects;
 using LightSouls.Combat.Bosses;
 using LightSouls.Common;
+using LightSouls.Common.Localization;
+using LightSouls.Game.Gameplay;
 using LightSouls.Lobby;
 using LightSouls.MapGeneration;
 using LightSouls.UI;
@@ -103,8 +105,22 @@ namespace LightSouls.Game
         private bool mustLeaveExitArea;
         private bool exitPortalOpen;
         private GameObject exitPortalVisual;
+        private RunPactRuntimeApplier pactApplier;
+        private DynamicRoomObjectiveController objectiveController;
+        private int dungeonSeedForObjectives;
+        private int clearedNormalRoomIndex;
+        private GameObject emberPortalVisual;
+        private GameObject abyssPortalVisual;
+        private bool dualPortalsOpen;
+        private DepthCurseId pendingAbyssCurse;
+        private Vector3 emberPortalPosition;
+        private Vector3 abyssPortalPosition;
 
         public bool IsExitPortalOpen => exitPortalOpen;
+        public bool HasDualPortalsOpen => dualPortalsOpen;
+        public DepthCurseId PendingAbyssCurse => pendingAbyssCurse;
+        public RunPactRuntimeApplier PactApplier => pactApplier;
+        public DynamicRoomObjectiveController ObjectiveController => objectiveController;
         public float ReturnToShopChance
         {
             get => returnToShopChance;
@@ -151,6 +167,32 @@ namespace LightSouls.Game
             return hitStopController;
         }
 
+        private RunPactRuntimeApplier EnsurePactApplier()
+        {
+            if (pactApplier == null)
+            {
+                pactApplier = GetComponent<RunPactRuntimeApplier>();
+            }
+            if (pactApplier == null)
+            {
+                pactApplier = gameObject.AddComponent<RunPactRuntimeApplier>();
+            }
+            return pactApplier;
+        }
+
+        private DynamicRoomObjectiveController EnsureObjectiveController()
+        {
+            if (objectiveController == null)
+            {
+                objectiveController = GetComponent<DynamicRoomObjectiveController>();
+            }
+            if (objectiveController == null)
+            {
+                objectiveController = gameObject.AddComponent<DynamicRoomObjectiveController>();
+            }
+            return objectiveController;
+        }
+
         private void Awake()
         {
             if (dungeonGenerator == null || playerPrefab == null || enemySpawner == null)
@@ -173,6 +215,8 @@ namespace LightSouls.Game
             {
                 EnsureHitStopController();
             }
+            EnsurePactApplier();
+            EnsureObjectiveController();
             CombatImpactFeedback.Impact += HandleCombatImpact;
         }
 
@@ -225,9 +269,37 @@ namespace LightSouls.Game
                 return;
             }
 
+            float radiusSq = exitReachRadius * exitReachRadius;
+            if (dualPortalsOpen)
+            {
+                Vector3 emberOffset = player.transform.position - emberPortalPosition;
+                emberOffset.y = 0f;
+                Vector3 abyssOffset = player.transform.position - abyssPortalPosition;
+                abyssOffset.y = 0f;
+                bool insideEmber = emberOffset.sqrMagnitude <= radiusSq;
+                bool insideAbyss = abyssOffset.sqrMagnitude <= radiusSq;
+                bool insideAny = insideEmber || insideAbyss;
+
+                if (mustLeaveExitArea)
+                {
+                    if (!insideAny) mustLeaveExitArea = false;
+                    return;
+                }
+
+                if (insideEmber)
+                {
+                    EnterEmberReturnPortal();
+                }
+                else if (insideAbyss)
+                {
+                    EnterAbyssDepthPortal();
+                }
+                return;
+            }
+
             var offset = player.transform.position - levelExitPoint.position;
             offset.y = 0f;
-            bool insideExitArea = offset.sqrMagnitude <= exitReachRadius * exitReachRadius;
+            bool insideExitArea = offset.sqrMagnitude <= radiusSq;
             // Không tự kết thúc nếu người chơi đứng ngay trên đích lúc vừa dọn phòng cuối.
             // Họ phải rời vùng đích rồi quay lại, để có cơ hội nhặt phần thưởng.
             if (mustLeaveExitArea)
@@ -251,6 +323,10 @@ namespace LightSouls.Game
 
             levelExitPoint = context.LevelExitPoint;
             runtimeContext = context;
+            dungeonSeedForObjectives = context.Layout != null ? context.Layout.seed : 1337;
+            clearedNormalRoomIndex = 0;
+            dualPortalsOpen = false;
+            pendingAbyssCurse = DepthCurseId.None;
             nextTreasureRoomIndex = 0;
             roomDirectorBridges.Clear();
             RunState.RecordDungeonEntry();
@@ -339,6 +415,19 @@ namespace LightSouls.Game
         private void PrepareExitPortal()
         {
             exitPortalOpen = false;
+            dualPortalsOpen = false;
+            pendingAbyssCurse = DepthCurseId.None;
+            if (emberPortalVisual != null)
+            {
+                Destroy(emberPortalVisual);
+                emberPortalVisual = null;
+            }
+            if (abyssPortalVisual != null)
+            {
+                Destroy(abyssPortalVisual);
+                abyssPortalVisual = null;
+            }
+
             exitPortalVisual = levelExitPoint.gameObject;
             if (levelExitPoint == exitRoom.transform)
             {
@@ -353,20 +442,141 @@ namespace LightSouls.Game
                 exitPortalVisual.GetComponent<Renderer>().material.color = new Color(0.65f, 0.32f, 0.9f);
             }
             exitPortalVisual.SetActive(false);
+
+            Vector3 basePos = levelExitPoint.position;
+            emberPortalPosition = basePos + new Vector3(-2.2f, 0f, 0f);
+            abyssPortalPosition = basePos + new Vector3(2.2f, 0f, 0f);
+        }
+
+        private GameObject CreateDualPortalVisual(string name, Vector3 position, Color color, string labelText)
+        {
+            var portal = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            portal.name = name;
+            portal.transform.position = position + Vector3.up * 0.08f;
+            portal.transform.localScale = new Vector3(2.4f, 0.08f, 2.4f);
+            var col = portal.GetComponent<Collider>();
+            if (col != null)
+            {
+                col.enabled = false;
+                Destroy(col);
+            }
+            var renderer = portal.GetComponent<Renderer>();
+            if (renderer != null)
+            {
+                renderer.material.color = color;
+            }
+
+            VfxFactory.Aura(portal.transform, new Color(color.r, color.g, color.b, 0.85f), 20f, 0.78f,
+                Vector3.up * 0.65f, 0.16f, 1.0f, "VFX_" + name);
+
+            var labelGo = new GameObject("Label", typeof(TextMesh));
+            labelGo.transform.SetParent(portal.transform, false);
+            labelGo.transform.localPosition = new Vector3(0f, 22f, 0f);
+            labelGo.transform.localScale = new Vector3(0.42f, 12.5f, 0.42f);
+            var mesh = labelGo.GetComponent<TextMesh>();
+            mesh.text = labelText;
+            mesh.fontSize = 36;
+            mesh.characterSize = 0.08f;
+            mesh.anchor = TextAnchor.MiddleCenter;
+            mesh.alignment = TextAlignment.Center;
+            mesh.color = color;
+            return portal;
         }
 
         private void OpenMysteryPortal(bool materialRewards=false)
         {
-            if (exitPortalOpen || exitPortalVisual == null || player == null || player.IsDead || isFinished) return;
+            if (exitPortalOpen || levelExitPoint == null || player == null || player.IsDead || isFinished) return;
             exitPortalOpen = true;
-            exitPortalVisual.SetActive(true);
-            // Identical appearance for either outcome: no route is rolled or displayed yet.
-            VfxFactory.Aura(exitPortalVisual.transform, new Color(0.65f, 0.35f, 1f, 0.8f), 22f, 0.85f,
-                Vector3.up * 0.65f, 0.17f, 1.1f, "VFX_MysteryExit");
-            var offset = player.transform.position - levelExitPoint.position;
-            offset.y = 0f;
-            mustLeaveExitArea = offset.sqrMagnitude <= exitReachRadius * exitReachRadius;
-            CombatToast.Show(materialRewards?"Cổng bí ẩn đã mở. Nhặt nguyên liệu và mở hòm trước nhé.":"Cổng bí ẩn đã mở. Bước vào để biết điểm đến.");
+            dualPortalsOpen = true;
+
+            Vector3 basePos = levelExitPoint.position;
+            emberPortalPosition = basePos + new Vector3(-2.2f, 0f, 0f);
+            abyssPortalPosition = basePos + new Vector3(2.2f, 0f, 0f);
+            pendingAbyssCurse = CursedPactCatalog.RollDepthCurse(dungeonSeedForObjectives ^ (RunState.DungeonsEntered * 313));
+
+            if (exitPortalVisual != null && exitPortalVisual != levelExitPoint.gameObject)
+            {
+                exitPortalVisual.SetActive(false);
+            }
+
+            emberPortalVisual = CreateDualPortalVisual(
+                "Portal_EmberReturn",
+                emberPortalPosition,
+                new Color(0.95f, 0.82f, 0.48f, 1f),
+                LocalizationService.Get("portal.ember.label", "Cổng Tro Tàn (Về Sảnh)"));
+
+            string abyssLabel = LocalizationService.Get("portal.abyss.label", "Cổng Vực Thẳm (x2 Nguyên Liệu)");
+            string curseTitle = CursedPactCatalog.GetDepthCurseTitle(pendingAbyssCurse);
+            if (!string.IsNullOrEmpty(curseTitle))
+            {
+                abyssLabel += "\n" + curseTitle;
+            }
+            abyssPortalVisual = CreateDualPortalVisual(
+                "Portal_AbyssDepth",
+                abyssPortalPosition,
+                new Color(0.78f, 0.20f, 0.56f, 1f),
+                abyssLabel);
+
+            float radiusSq = exitReachRadius * exitReachRadius;
+            Vector3 emberOffset = player.transform.position - emberPortalPosition;
+            emberOffset.y = 0f;
+            Vector3 abyssOffset = player.transform.position - abyssPortalPosition;
+            abyssOffset.y = 0f;
+            mustLeaveExitArea = emberOffset.sqrMagnitude <= radiusSq || abyssOffset.sqrMagnitude <= radiusSq;
+
+            CombatToast.Show(LocalizationService.Get(
+                "portal.dual.toast",
+                materialRewards ? "Hai cổng đã mở! Nhặt nguyên liệu và chọn lối đi." : "Hai cổng đã mở: Tro Tàn hoặc Vực Thẳm."));
+        }
+
+        public void EnterEmberReturnPortal()
+        {
+            if (isFinished) return;
+            isFinished = true;
+            if (player != null)
+            {
+                player.SetInputActive(false);
+                var health = player.GetComponent<HealthComponent>();
+                if (health != null)
+                {
+                    health.Heal(health.MaxHealth);
+                }
+            }
+
+            RunState.SetPortalArrivalMessage(LocalizationService.Get("portal.ember.label", "Cổng Tro Tàn đưa bạn về sảnh."));
+            SceneLoader.LoadLobby();
+        }
+
+        public void EnterAbyssDepthPortal()
+        {
+            if (isFinished) return;
+            isFinished = true;
+            if (player != null)
+            {
+                player.SetInputActive(false);
+            }
+
+            RunPactState.SetDepthCurse(pendingAbyssCurse, 1);
+
+            DungeonEntry destination = BossPortalRouter.ChooseDestination(dungeonGenerator.Catalog,
+                RunState.SelectedDungeonId, dungeonGenerator.ActiveConfig, 0f,
+                Random.value, Random.value);
+
+            if (destination == null)
+            {
+                RunState.SetPortalArrivalMessage("Không còn ngục khác. Trở về sảnh mua đồ.");
+                SceneLoader.LoadLobby();
+                return;
+            }
+
+            RunState.SelectedDungeonId = destination.dungeonId;
+            if (player != null)
+            {
+                RunState.CarryHealthToNextDungeon(player.CurrentHealth / Mathf.Max(1f, player.MaxHealth));
+            }
+            string curseTitle = CursedPactCatalog.GetDepthCurseTitle(pendingAbyssCurse);
+            RunState.SetPortalArrivalMessage("Vực Thẳm (" + curseTitle + "): " + destination.displayName);
+            SceneLoader.LoadGame();
         }
 
         private void EnterMysteryPortal()
@@ -513,6 +723,9 @@ namespace LightSouls.Game
             {
                 backpack.SetPlayer(player);
             }
+
+            EnsurePactApplier().Bind(player);
+            EnsureObjectiveController();
         }
 
         private void HandleRoomEnteredCombat(RoomModule room)
@@ -532,6 +745,19 @@ namespace LightSouls.Game
                 player.InLockedCombat = true;
             }
 
+            bool isNormalCombat = room.RoomType != RoomType.Exit && room.RoomType != RoomType.Start &&
+                                  room.RoomType != RoomType.Treasure && room.VendingMachine == null;
+            if (isNormalCombat)
+            {
+                EnsureObjectiveController().BeginForRoom(
+                    room.GetCurrentWorldBounds(),
+                    room.transform.position.y,
+                    dungeonSeedForObjectives,
+                    clearedNormalRoomIndex,
+                    true,
+                    player);
+            }
+
             if(room.RoomType==RoomType.Exit)
             {
                 if(!enemySpawner.SpawnBoss(room.GetCurrentWorldBounds(),room.transform.position.y,player))
@@ -545,8 +771,19 @@ namespace LightSouls.Game
                     room.GetComponent<BossArenaDressing>()?.Apply(enemySpawner.ActiveBoss.Definition);
                     if(cameraFollow!=null)cameraFollow.SetBossFocus(enemySpawner.ActiveBoss);
                 }
+                List<EnemyBase> bossRoomEnemies = CollectEnemiesInRoom(room);
+                EnsurePactApplier().RegisterRoomEnemies(bossRoomEnemies);
             }
-            else enemySpawner.SpawnWave(room.EnemySpawnPoints);
+            else
+            {
+                enemySpawner.SpawnWave(room.EnemySpawnPoints);
+                List<EnemyBase> spawned = CollectEnemiesInRoom(room);
+                EnsurePactApplier().RegisterRoomEnemies(spawned);
+                if (isNormalCombat)
+                {
+                    EnsureObjectiveController().AttachEnemies(spawned);
+                }
+            }
         }
 
         private void HandleWaveDefeated()
@@ -559,6 +796,8 @@ namespace LightSouls.Game
             var room = roomInCombat;
             roomInCombat = null;
             var defeatedBoss=currentBossKind;currentBossKind=null;
+            EnsureObjectiveController().CompleteRoomClear();
+            EnsurePactApplier().ClearRoomEnemies();
             if(room.RoomType==RoomType.Exit && cameraFollow!=null)cameraFollow.SetBossFocus(null);
             if (player != null)
             {
@@ -573,10 +812,30 @@ namespace LightSouls.Game
 
             if(craftingCatalog==null)craftingCatalog=CraftingCatalogSO.Load();
             Vector3? portal=room.RoomType==RoomType.Exit&&levelExitPoint!=null?levelExitPoint.position:null;
-            int materialDrops=CraftingLootDrops.SpawnInRoom(craftingCatalog,room.GetCurrentWorldBounds(),room.transform.position.y,
-                player!=null?player.transform.position:room.transform.position,defeatedBoss,RunState.SelectedDungeonId,portal,exitReachRadius+1.2f);
+            Vector3 dropAnchor = player != null ? player.transform.position : room.transform.position;
+            Bounds roomBounds = room.GetCurrentWorldBounds();
+            float floorY = room.transform.position.y;
+            int materialDrops=CraftingLootDrops.SpawnInRoom(craftingCatalog,roomBounds,floorY,
+                dropAnchor,defeatedBoss,RunState.SelectedDungeonId,portal,exitReachRadius+1.2f);
+            if (RunPactState.MaterialRewardMultiplier > 1)
+            {
+                materialDrops += CraftingLootDrops.SpawnInRoom(craftingCatalog, roomBounds, floorY,
+                    dropAnchor, defeatedBoss, RunState.SelectedDungeonId, portal, exitReachRadius + 1.2f);
+            }
             if (room.RoomType == RoomType.Exit) OpenMysteryPortal(materialDrops>0);
             else if(materialDrops>0)CombatToast.Show("Nguyên liệu chế tạo đã rơi ra!");
+
+            bool isNormalCombat = room.RoomType != RoomType.Exit && room.RoomType != RoomType.Start &&
+                                  room.RoomType != RoomType.Treasure && room.VendingMachine == null;
+            if (isNormalCombat)
+            {
+                int shrineSeed = dungeonSeedForObjectives ^ (clearedNormalRoomIndex * 997) ^ 0x51A7;
+                if (RunPactState.RecordNormalRoomClearedForShrine())
+                {
+                    PactShrineController.SpawnInRoom(roomBounds, floorY, dropAnchor, shrineSeed);
+                }
+                clearedNormalRoomIndex++;
+            }
 
             RunState.AddCoins(coinsPerClearedRoom);
             RunState.RecordCombatClear();
@@ -743,14 +1002,14 @@ namespace LightSouls.Game
             return true;
         }
 
-        private static void AttachEnemiesInRoom(RoomCombatDirectorBridge bridge, RoomModule room)
+        private static List<EnemyBase> CollectEnemiesInRoom(RoomModule room)
         {
-            if (bridge == null || room == null) return;
+            var inRoom = new List<EnemyBase>();
+            if (room == null) return inRoom;
             EnemyBase[] allEnemies = FindObjectsByType<EnemyBase>(FindObjectsSortMode.None);
-            if (allEnemies == null || allEnemies.Length == 0) return;
+            if (allEnemies == null || allEnemies.Length == 0) return inRoom;
             Bounds bounds = room.GetCurrentWorldBounds();
             bounds.Expand(new Vector3(0.5f, 1.0f, 0.5f));
-            var inRoom = new List<EnemyBase>(allEnemies.Length);
             for (int i = 0; i < allEnemies.Length; i++)
             {
                 EnemyBase enemy = allEnemies[i];
@@ -759,6 +1018,13 @@ namespace LightSouls.Game
                     inRoom.Add(enemy);
                 }
             }
+            return inRoom;
+        }
+
+        private static void AttachEnemiesInRoom(RoomCombatDirectorBridge bridge, RoomModule room)
+        {
+            if (bridge == null || room == null) return;
+            List<EnemyBase> inRoom = CollectEnemiesInRoom(room);
             if (inRoom.Count > 0)
             {
                 bridge.AttachToRoomEnemies(inRoom);
