@@ -1,4 +1,5 @@
 using System;
+using LightSouls.Common;
 using UnityEngine;
 
 namespace LightSouls.Combat.UI
@@ -109,6 +110,7 @@ namespace LightSouls.Combat.UI
 
         private static RuneInkSkinId _selectedSkin = RuneInkSkinId.AshInk;
         private static bool _loaded;
+        private static string _loadedPlayerId = string.Empty;
 
         public static event Action<RuneInkSkinDefinition> SkinChanged;
 
@@ -128,6 +130,7 @@ namespace LightSouls.Combat.UI
         {
             SkinChanged = null;
             _loaded = false;
+            _loadedPlayerId = string.Empty;
             _selectedSkin = RuneInkSkinId.AshInk;
         }
 
@@ -135,6 +138,7 @@ namespace LightSouls.Combat.UI
         {
             SkinChanged = null;
             _selectedSkin = RuneInkSkinId.AshInk;
+            _loadedPlayerId = AccountStorageScope.SanitizePlayerId(AccountStorageScope.ActivePlayerId);
             _loaded = true;
         }
 
@@ -166,10 +170,11 @@ namespace LightSouls.Combat.UI
             }
 
             _selectedSkin = id;
+            _loadedPlayerId = AccountStorageScope.SanitizePlayerId(AccountStorageScope.ActivePlayerId);
             _loaded = true;
-            if (persist)
+            if (persist && !AccountStorageScope.IsLocalAdmin)
             {
-                PlayerPrefs.SetInt(SelectedSkinPrefKey, (int)id);
+                PlayerPrefs.SetInt(AccountStorageScope.GetAccountPrefKey(SelectedSkinPrefKey), (int)id);
             }
 
             SkinChanged?.Invoke(Get(id));
@@ -178,12 +183,16 @@ namespace LightSouls.Combat.UI
 
         private static void EnsureLoaded()
         {
-            if (_loaded)
+            string currentScope = AccountStorageScope.SanitizePlayerId(AccountStorageScope.ActivePlayerId);
+            if (_loaded && string.Equals(_loadedPlayerId, currentScope, StringComparison.Ordinal))
             {
                 return;
             }
             _loaded = true;
-            int raw = PlayerPrefs.GetInt(SelectedSkinPrefKey, 0);
+            _loadedPlayerId = currentScope;
+            int raw = AccountStorageScope.IsLocalAdmin
+                ? 0
+                : PlayerPrefs.GetInt(AccountStorageScope.GetAccountPrefKey(SelectedSkinPrefKey), 0);
             _selectedSkin = (raw >= 0 && raw < SkinCount) ? (RuneInkSkinId)raw : RuneInkSkinId.AshInk;
         }
     }

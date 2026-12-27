@@ -20,6 +20,8 @@ namespace LightSouls.Game.Gameplay
         private bool _used;
         private Transform _crystal;
         private Renderer _crystalRenderer;
+        private Material _pedestalMaterial;
+        private Material _crystalMaterial;
         private ParticleSystem _aura;
         private Transform _labelTransform;
         private Vector3 _crystalBaseLocalPos;
@@ -75,9 +77,14 @@ namespace LightSouls.Game.Gameplay
         private void MarkUsed()
         {
             _used = true;
-            if (_crystalRenderer != null)
+            if (_crystalMaterial != null)
             {
-                _crystalRenderer.material.color = new Color(0.28f, 0.28f, 0.32f, 1f);
+                _crystalMaterial.color = new Color(0.28f, 0.28f, 0.32f, 1f);
+            }
+            else if (_crystalRenderer != null)
+            {
+                _crystalMaterial = _crystalRenderer.material;
+                _crystalMaterial.color = new Color(0.28f, 0.28f, 0.32f, 1f);
             }
             if (_aura != null)
             {
@@ -86,6 +93,22 @@ namespace LightSouls.Game.Gameplay
             if (_labelTransform != null)
             {
                 _labelTransform.gameObject.SetActive(false);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (_pedestalMaterial != null)
+            {
+                if (Application.isPlaying) Destroy(_pedestalMaterial);
+                else DestroyImmediate(_pedestalMaterial);
+                _pedestalMaterial = null;
+            }
+            if (_crystalMaterial != null)
+            {
+                if (Application.isPlaying) Destroy(_crystalMaterial);
+                else DestroyImmediate(_crystalMaterial);
+                _crystalMaterial = null;
             }
         }
 
@@ -138,7 +161,13 @@ namespace LightSouls.Game.Gameplay
                 pedCol.enabled = false;
                 Destroy(pedCol);
             }
-            pedestal.GetComponent<Renderer>().material.color = new Color(0.20f, 0.19f, 0.24f, 1f);
+            Renderer pedestalRenderer = pedestal.GetComponent<Renderer>();
+            Material pedestalMaterial = null;
+            if (pedestalRenderer != null)
+            {
+                pedestalMaterial = pedestalRenderer.material;
+                pedestalMaterial.color = new Color(0.20f, 0.19f, 0.24f, 1f);
+            }
 
             // Floating crystal
             GameObject crystal = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -154,7 +183,12 @@ namespace LightSouls.Game.Gameplay
                 Destroy(crysCol);
             }
             Renderer crystalRenderer = crystal.GetComponent<Renderer>();
-            crystalRenderer.material.color = new Color(0.84f, 0.28f, 0.42f, 1f);
+            Material crystalMaterial = null;
+            if (crystalRenderer != null)
+            {
+                crystalMaterial = crystalRenderer.material;
+                crystalMaterial.color = new Color(0.84f, 0.28f, 0.42f, 1f);
+            }
 
             // World billboard label
             var labelGo = new GameObject("ShrineLabel", typeof(TextMesh));
@@ -183,6 +217,8 @@ namespace LightSouls.Game.Gameplay
             controller._crystal = crystal.transform;
             controller._crystalBaseLocalPos = crystal.transform.localPosition;
             controller._crystalRenderer = crystalRenderer;
+            controller._pedestalMaterial = pedestalMaterial;
+            controller._crystalMaterial = crystalMaterial;
             controller._aura = aura;
             controller._labelTransform = labelGo.transform;
             return controller;

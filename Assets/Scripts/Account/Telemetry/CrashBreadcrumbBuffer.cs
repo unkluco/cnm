@@ -31,6 +31,10 @@ namespace LightSouls.Account.Telemetry
         public const int MaxMessageLength = 256;
         public const int MaxStackLength = 512;
 
+        private static readonly Regex PemPrivateKeyPattern = new Regex(
+            @"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
         private static readonly Regex EmailPattern = new Regex(
             @"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
             RegexOptions.Compiled);
@@ -40,8 +44,20 @@ namespace LightSouls.Account.Telemetry
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         private static readonly Regex SecretKvPattern = new Regex(
-            @"(password|passwd|secret|accessToken|api_key|token)\s*[:=]\s*""?[^\s,""&}]+""?",
+            @"(password|passwd|secret|accessToken|authorization|cookie|api_key|private_key|token)\s*[:=]\s*""?[^\s,""&}]+""?",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex Ipv4Pattern = new Regex(
+            @"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
+            RegexOptions.Compiled);
+
+        private static readonly Regex CardCandidatePattern = new Regex(
+            @"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)",
+            RegexOptions.Compiled);
+
+        private static readonly Regex PhonePattern = new Regex(
+            @"(?<!\w)\+?\d[\d\s\-().]{7,}\d(?!\w)",
+            RegexOptions.Compiled);
 
         [ThreadStatic]
         private static bool _inHandler;
@@ -79,10 +95,59 @@ namespace LightSouls.Account.Telemetry
                 return string.Empty;
             }
 
-            string redacted = BearerOrJwtPattern.Replace(input, "[REDACTED]");
+            string redacted = PemPrivateKeyPattern.Replace(input, "[REDACTED]");
+            redacted = BearerOrJwtPattern.Replace(redacted, "[REDACTED]");
             redacted = EmailPattern.Replace(redacted, "[REDACTED]");
             redacted = SecretKvPattern.Replace(redacted, "$1=[REDACTED]");
+            redacted = CardCandidatePattern.Replace(redacted, match =>
+            {
+                string digits = ExtractDigits(match.Value);
+                return digits.Length >= 13 && digits.Length <= 19 && PassesLuhn(digits)
+                    ? "[REDACTED]"
+                    : match.Value;
+            });
+            redacted = Ipv4Pattern.Replace(redacted, "[REDACTED]");
+            redacted = PhonePattern.Replace(redacted, match =>
+            {
+                string digits = ExtractDigits(match.Value);
+                return digits.Length >= 9 && digits.Length <= 15
+                    ? "[REDACTED]"
+                    : match.Value;
+            });
             return redacted;
+        }
+
+        private static string ExtractDigits(string text)
+        {
+            var chars = new char[text.Length];
+            int count = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c >= '0' && c <= '9')
+                {
+                    chars[count++] = c;
+                }
+            }
+            return new string(chars, 0, count);
+        }
+
+        private static bool PassesLuhn(string digits)
+        {
+            int sum = 0;
+            bool doubleDigit = false;
+            for (int i = digits.Length - 1; i >= 0; i--)
+            {
+                int d = digits[i] - '0';
+                if (doubleDigit)
+                {
+                    d *= 2;
+                    if (d > 9) d -= 9;
+                }
+                sum += d;
+                doubleDigit = !doubleDigit;
+            }
+            return sum % 10 == 0;
         }
 
         public void StartListening()

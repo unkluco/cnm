@@ -42,6 +42,7 @@ namespace LightSouls.Account
         private float debounceDeadlineUnscaled;
 
         public ProfileApiConfigSO Config => config;
+        public IProfileApi ApiClient => apiClient;
         public PlayerProfileDto LatestProfile { get; private set; }
         public PlayerSaveDto LatestSave { get; private set; }
         public SyncBadgeState CurrentSyncState { get; private set; } = SyncBadgeState.Hidden;
@@ -93,7 +94,8 @@ namespace LightSouls.Account
         {
             if (isSaveDirty && Time.unscaledTime >= debounceDeadlineUnscaled)
             {
-                FlushDebouncedSave(flushPlayerPrefsToDisk: true, syncToCloud: true);
+                // Avoid synchronous PlayerPrefs.Save() hitches every 2.5s mid-combat; flush to disk on pause/quit/logout/run end.
+                FlushDebouncedSave(flushPlayerPrefsToDisk: false, syncToCloud: true);
             }
         }
 
@@ -198,12 +200,23 @@ namespace LightSouls.Account
                 return loginResult;
             }
 
-            if (AccountSession.IsLocalAdmin)
+            var p = loginResult.Data.player;
+            bool switchingAccount = AccountSession.IsLocalAdmin ||
+                (!string.IsNullOrEmpty(AccountSession.PlayerId) &&
+                 !string.Equals(AccountSession.PlayerId, p.playerId, StringComparison.Ordinal));
+            if (switchingAccount)
             {
+                statsSyncGeneration++;
+                saveSyncGeneration++;
+                isSyncingStats = false;
+                isSyncingSave = false;
+                isSaveDirty = false;
+                pendingResyncAfterCurrentSave = false;
+                LatestProfile = null;
+                LatestSave = null;
                 RunState.Reset();
             }
 
-            var p = loginResult.Data.player;
             AccountSession.SetSession(
                 p.playerId,
                 p.username,
@@ -294,7 +307,6 @@ namespace LightSouls.Account
 
         public void Logout()
         {
-            bool wasLocalAdmin = AccountSession.IsLocalAdmin;
             statsSyncGeneration++;
             saveSyncGeneration++;
             isSyncingStats = false;
@@ -305,10 +317,8 @@ namespace LightSouls.Account
             LatestSave = null;
             ledger.ClearSession();
             AccountSession.Clear();
-            if (wasLocalAdmin)
-            {
-                RunState.Reset();
-            }
+            RunState.Reset();
+            PlayerPrefs.Save();
             SetSyncStatus(SyncBadgeState.Hidden, string.Empty);
         }
 
@@ -317,6 +327,15 @@ namespace LightSouls.Account
             if (!AccountSession.IsCloudSyncEnabled)
             {
                 return;
+            }
+
+            if (isSaveDirty)
+            {
+                FlushDebouncedSave(flushPlayerPrefsToDisk: true, syncToCloud: true);
+            }
+            else
+            {
+                PlayerPrefs.Save();
             }
 
             ledger.RecordRunEnded(summary);

@@ -22,6 +22,8 @@ namespace LightSouls.Game.Gameplay
         private Action<CursedPactId> _onSelected;
         private Action _onSkipped;
         private bool _isOpen;
+        private float _timeScaleBeforeOpen = 1f;
+        private bool _hasCapturedTimeScale;
 
         public bool IsOpen => _isOpen;
 
@@ -66,6 +68,13 @@ namespace LightSouls.Game.Gameplay
                 }
             }
 
+            if (!_isOpen)
+            {
+                _timeScaleBeforeOpen = Time.timeScale;
+                _hasCapturedTimeScale = true;
+                Time.timeScale = 0f;
+            }
+
             _canvas.gameObject.SetActive(true);
             _isOpen = true;
             BackButtonStack.Push(this, HandleSkip);
@@ -89,6 +98,11 @@ namespace LightSouls.Game.Gameplay
             {
                 _canvas.gameObject.SetActive(false);
             }
+            if (_hasCapturedTimeScale)
+            {
+                Time.timeScale = _timeScaleBeforeOpen;
+                _hasCapturedTimeScale = false;
+            }
             _onSelected = null;
             _onSkipped = null;
         }
@@ -99,6 +113,11 @@ namespace LightSouls.Game.Gameplay
             {
                 _isOpen = false;
                 BackButtonStack.Remove(this);
+            }
+            if (_hasCapturedTimeScale)
+            {
+                Time.timeScale = _timeScaleBeforeOpen;
+                _hasCapturedTimeScale = false;
             }
         }
 

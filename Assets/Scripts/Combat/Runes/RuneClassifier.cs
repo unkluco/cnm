@@ -239,7 +239,7 @@ namespace LightSouls.Combat.Runes
             if(quantizeWeightsFloat16)
             {
                 ModelQuantizer.QuantizeWeights(QuantizationType.Float16,ref model);
-                using var ms=new MemoryStream();
+                using var ms=new MemoryStream(12*1024*1024);
                 ModelWriter.Save(ms,model);
                 ms.Position=0;
                 model=ModelLoader.Load(ms);
@@ -252,6 +252,7 @@ namespace LightSouls.Combat.Runes
             Backend=backend==RuneBackend.Auto?(canGpu&&Application.isMobilePlatform?RuneBackend.Gpu:RuneBackend.Cpu):backend;
             if(Backend==RuneBackend.Gpu&&!canGpu)Backend=RuneBackend.Cpu;
             worker=new Worker(model,Backend==RuneBackend.Gpu?BackendType.GPUCompute:BackendType.CPU);
+            if(Backend==RuneBackend.Cpu)model=null;
         }
 
         public RuneMatch RecognizeSync(IReadOnlyList<Vector2> points,int mask=RuneReferenceBank.AllMask,
@@ -284,7 +285,7 @@ namespace LightSouls.Combat.Runes
                 catch(Exception ex) when(Backend==RuneBackend.Gpu&&!disposeRequested)
                 {
                     UnityEngine.Debug.LogWarning("Rune GPU backend unavailable; switching to CPU: "+ex.Message);
-                    worker.Dispose();Backend=RuneBackend.Cpu;worker=new Worker(model,BackendType.CPU);
+                    worker.Dispose();Backend=RuneBackend.Cpu;worker=new Worker(model,BackendType.CPU);model=null;
                     return await EncodeAndMatch(normalizedInput,mask,threshold,margin,watch);
                 }
             }
@@ -329,7 +330,7 @@ namespace LightSouls.Combat.Runes
                 catch(Exception ex) when(Backend==RuneBackend.Gpu&&!disposeRequested)
                 {
                     UnityEngine.Debug.LogWarning("Rune GPU backend unavailable; switching to CPU: "+ex.Message);
-                    worker.Dispose();Backend=RuneBackend.Cpu;worker=new Worker(model,BackendType.CPU);
+                    worker.Dispose();Backend=RuneBackend.Cpu;worker=new Worker(model,BackendType.CPU);model=null;
                     return await EncodeAndScoreAsync(normalizedInput,mask,options,profile,watch);
                 }
             }
@@ -373,6 +374,7 @@ namespace LightSouls.Combat.Runes
                     worker.Dispose();
                     Backend = RuneBackend.Cpu;
                     worker = new Worker(model, BackendType.CPU);
+                    model = null;
                     float[] raw = await EncodeAsync(normalizedInput);
                     bool ok = RuneReferenceBank.TryNormalize(raw, out float[] unit);
                     return (ok, unit, (float)watch.Elapsed.TotalMilliseconds);
@@ -478,6 +480,7 @@ namespace LightSouls.Combat.Runes
         public void Dispose()
         {
             disposeRequested=true;
+            model=null;
             if(!busy){worker?.Dispose();worker=null;}
         }
     }

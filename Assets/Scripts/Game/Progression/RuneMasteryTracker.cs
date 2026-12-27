@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using LightSouls.Combat.Runes;
+using LightSouls.Common;
 using UnityEngine;
 
 namespace LightSouls.Game.Progression
@@ -16,17 +17,27 @@ namespace LightSouls.Game.Progression
         private const string DefaultFileName = "player_progression.json";
 
         private readonly string _storagePath;
+        private readonly bool _usesDefaultPath;
         private PlayerProgressionState _state;
 
         public string StoragePath => _storagePath;
+        public string DeviceId { get; }
+        public string OwnerPlayerId { get; }
         public PlayerProgressionState State => _state;
 
         public event Action<string> AchievementUnlocked;
 
-        public RuneMasteryTracker(string storagePath = null)
+        public RuneMasteryTracker(string storagePath = null, string deviceId = null, string ownerPlayerId = null)
         {
-            _storagePath = string.IsNullOrWhiteSpace(storagePath)
-                ? Path.Combine(Application.persistentDataPath, DefaultFileName)
+            _usesDefaultPath = string.IsNullOrWhiteSpace(storagePath);
+            OwnerPlayerId = !string.IsNullOrWhiteSpace(ownerPlayerId)
+                ? ownerPlayerId.Trim()
+                : (_usesDefaultPath ? AccountStorageScope.ActivePlayerId : string.Empty);
+            DeviceId = !string.IsNullOrWhiteSpace(deviceId)
+                ? deviceId.Trim()
+                : AccountStorageScope.GetOrCreateDeviceId();
+            _storagePath = _usesDefaultPath
+                ? AccountStorageScope.GetAccountFilePath(DefaultFileName, OwnerPlayerId)
                 : storagePath;
             _state = Load();
         }
@@ -37,25 +48,25 @@ namespace LightSouls.Game.Progression
 
         public List<string> RecordRuneCast(RuneGlyph glyph)
         {
-            _state.IncrementRuneCast(glyph);
+            _state.IncrementDeviceRuneCast(DeviceId, glyph);
             return CommitAndEvaluate();
         }
 
         public List<string> RecordRoomCleared()
         {
-            _state.roomsCleared = Math.Max(0, _state.roomsCleared + 1);
+            _state.IncrementDeviceRoomsCleared(DeviceId);
             return CommitAndEvaluate();
         }
 
         public List<string> RecordBossDefeated()
         {
-            _state.bossesDefeated = Math.Max(0, _state.bossesDefeated + 1);
+            _state.IncrementDeviceBossesDefeated(DeviceId);
             return CommitAndEvaluate();
         }
 
         public List<string> RecordDailyRunCompleted()
         {
-            _state.dailyRunsCompleted = Math.Max(0, _state.dailyRunsCompleted + 1);
+            _state.IncrementDeviceDailyRunsCompleted(DeviceId);
             return CommitAndEvaluate();
         }
 
@@ -86,9 +97,14 @@ namespace LightSouls.Game.Progression
 
         private PlayerProgressionState Load()
         {
-            if (!File.Exists(_storagePath))
+            if (_usesDefaultPath && AccountStorageScope.IsLocalAdmin)
             {
                 return new PlayerProgressionState();
+            }
+
+            if (!File.Exists(_storagePath))
+            {
+                return new PlayerProgressionState { ownerPlayerId = OwnerPlayerId };
             }
 
             try
@@ -97,28 +113,36 @@ namespace LightSouls.Game.Progression
                 if (info.Length > MaxFileBytes)
                 {
                     Debug.LogWarning("[RuneMasteryTracker] Progression file exceeded byte limit; resetting.");
-                    return new PlayerProgressionState();
+                    return new PlayerProgressionState { ownerPlayerId = OwnerPlayerId };
                 }
 
                 string json = File.ReadAllText(_storagePath, Encoding.UTF8);
                 if (string.IsNullOrWhiteSpace(json))
                 {
-                    return new PlayerProgressionState();
+                    return new PlayerProgressionState { ownerPlayerId = OwnerPlayerId };
                 }
 
                 PlayerProgressionState parsed = JsonUtility.FromJson<PlayerProgressionState>(json);
                 if (parsed == null)
                 {
-                    return new PlayerProgressionState();
+                    return new PlayerProgressionState { ownerPlayerId = OwnerPlayerId };
                 }
 
                 if (parsed.runeMastery == null)
                 {
                     parsed.runeMastery = new List<RuneMasteryRecord>();
                 }
+                if (parsed.deviceCounters == null)
+                {
+                    parsed.deviceCounters = new List<DeviceProgressionCounter>();
+                }
                 if (parsed.unlockedAchievementIds == null)
                 {
                     parsed.unlockedAchievementIds = new List<string>();
+                }
+                if (parsed.ownerPlayerId == null)
+                {
+                    parsed.ownerPlayerId = string.Empty;
                 }
                 parsed.roomsCleared = Math.Max(0, parsed.roomsCleared);
                 parsed.bossesDefeated = Math.Max(0, parsed.bossesDefeated);
@@ -129,12 +153,22 @@ namespace LightSouls.Game.Progression
             catch (Exception ex)
             {
                 Debug.LogWarning($"[RuneMasteryTracker] Failed to load progression ({ex.GetType().Name}); starting fresh.");
-                return new PlayerProgressionState();
+                return new PlayerProgressionState { ownerPlayerId = OwnerPlayerId };
             }
         }
 
         private void Save()
         {
+            if (_usesDefaultPath && AccountStorageScope.IsLocalAdmin)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(_state.ownerPlayerId) && !string.IsNullOrEmpty(OwnerPlayerId))
+            {
+                _state.ownerPlayerId = OwnerPlayerId;
+            }
+
             string dir = Path.GetDirectoryName(_storagePath);
             if (!string.IsNullOrEmpty(dir))
             {

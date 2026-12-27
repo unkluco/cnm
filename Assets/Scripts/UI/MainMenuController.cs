@@ -23,11 +23,20 @@ namespace LightSouls.UI
                 settingsScreen = FindAnyObjectByType<SettingsScreen>(FindObjectsInactive.Include);
             }
 
-            playButton.onClick.AddListener(SceneLoader.StartNewRun);
+            if (playButton != null)
+            {
+                playButton.onClick.AddListener(SceneLoader.StartNewRun);
+            }
             AddARArenaButton();
-            quitButton.onClick.AddListener(SceneLoader.QuitGame);
-            settingsButton.onClick.AddListener(OpenSettings);
-            settingsButton.gameObject.SetActive(settingsScreen != null);
+            if (quitButton != null)
+            {
+                quitButton.onClick.AddListener(SceneLoader.QuitGame);
+            }
+            if (settingsButton != null)
+            {
+                settingsButton.onClick.AddListener(OpenSettings);
+                settingsButton.gameObject.SetActive(settingsScreen != null);
+            }
         }
 
         private void AddARArenaButton()
@@ -65,9 +74,18 @@ namespace LightSouls.UI
             Time.timeScale = 1f;
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
-            MenuUtility.Select(playButton);
+            if (playButton != null)
+            {
+                MenuUtility.Select(playButton);
+            }
         }
 
-        private void OpenSettings() => settingsScreen.Open(settingsButton);
+        private void OpenSettings()
+        {
+            if (settingsScreen != null)
+            {
+                settingsScreen.Open(settingsButton);
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
+using LightSouls.Common;
 using UnityEngine;
 
 namespace LightSouls.Account
@@ -10,6 +11,7 @@ namespace LightSouls.Account
     [Serializable]
     public sealed class DailyQueuedSubmission
     {
+        public string ownerPlayerId;
         public string utcDay;
         public string finalDigest;
         public string rawReplayJson;
@@ -22,6 +24,7 @@ namespace LightSouls.Account
     internal sealed class DailySubmissionQueueFile
     {
         public int version = 1;
+        public string ownerPlayerId;
         public List<DailyQueuedSubmission> items = new List<DailyQueuedSubmission>();
     }
 
@@ -31,6 +34,7 @@ namespace LightSouls.Account
         public int Submitted;
         public int Dropped;
         public int Deferred;
+        public int SkippedWrongOwner;
         public int Remaining;
         public bool PausedForAuth;
         public string LastError = string.Empty;
@@ -50,22 +54,39 @@ namespace LightSouls.Account
         private const string DefaultFileName = "daily_submission_queue.json";
 
         private readonly string storagePath;
+        private readonly string ownerPlayerId;
         private readonly List<DailyQueuedSubmission> items = new List<DailyQueuedSubmission>();
 
         public string StoragePath => storagePath;
+        public string OwnerPlayerId => ownerPlayerId;
         public int Count => items.Count;
         public IReadOnlyList<DailyQueuedSubmission> Items => items;
 
-        public DailySubmissionQueue(string storagePath = null)
+        public DailySubmissionQueue(string storagePath = null, string ownerPlayerId = null)
         {
-            this.storagePath = string.IsNullOrWhiteSpace(storagePath)
-                ? Path.Combine(Application.persistentDataPath, DefaultFileName)
+            bool usesDefaultPath = string.IsNullOrWhiteSpace(storagePath);
+            this.ownerPlayerId = !string.IsNullOrWhiteSpace(ownerPlayerId)
+                ? ownerPlayerId.Trim()
+                : (usesDefaultPath ? AccountStorageScope.ActivePlayerId : string.Empty);
+            this.storagePath = usesDefaultPath
+                ? AccountStorageScope.GetAccountFilePath(DefaultFileName, ownerPlayerId)
                 : storagePath;
             Load();
         }
 
-        public bool Enqueue(string utcDay, string finalDigest, string rawReplayJson, DateTime utcNow)
+        public bool Enqueue(string utcDay, string finalDigest, string rawReplayJson, DateTime utcNow, string ownerPlayerId = null)
         {
+            string resolvedOwner = !string.IsNullOrWhiteSpace(ownerPlayerId)
+                ? ownerPlayerId.Trim()
+                : (!string.IsNullOrWhiteSpace(this.ownerPlayerId)
+                    ? this.ownerPlayerId
+                    : AccountSession.PlayerId);
+            if (string.IsNullOrWhiteSpace(resolvedOwner) ||
+                string.Equals(resolvedOwner, AccountSession.LocalAdminPlayerId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
             if (string.IsNullOrWhiteSpace(utcDay) ||
                 string.IsNullOrWhiteSpace(finalDigest) ||
                 string.IsNullOrWhiteSpace(rawReplayJson))
@@ -81,7 +102,8 @@ namespace LightSouls.Account
             string normalizedDigest = finalDigest.Trim();
             for (int i = 0; i < items.Count; i++)
             {
-                if (string.Equals(items[i].finalDigest, normalizedDigest, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(items[i].ownerPlayerId, resolvedOwner, StringComparison.Ordinal) &&
+                    string.Equals(items[i].finalDigest, normalizedDigest, StringComparison.OrdinalIgnoreCase))
                 {
                     return false;
                 }
@@ -95,6 +117,7 @@ namespace LightSouls.Account
             long nowTicks = NormalizeUtcTicks(utcNow);
             items.Add(new DailyQueuedSubmission
             {
+                ownerPlayerId = resolvedOwner,
                 utcDay = utcDay.Trim(),
                 finalDigest = normalizedDigest,
                 rawReplayJson = rawReplayJson,
@@ -107,7 +130,7 @@ namespace LightSouls.Account
             return true;
         }
 
-        public async Task<DailyQueueFlushReport> FlushPendingAsync(IProfileApi api, string accessToken, DateTime utcNow)
+        public async Task<DailyQueueFlushReport> FlushPendingAsync(IProfileApi api, string accessToken, DateTime utcNow, string currentPlayerId = null)
         {
             var report = new DailyQueueFlushReport
             {
@@ -127,6 +150,16 @@ namespace LightSouls.Account
                 return report;
             }
 
+            string expectedOwner = !string.IsNullOrWhiteSpace(currentPlayerId)
+                ? currentPlayerId.Trim()
+                : AccountSession.PlayerId;
+            if (string.IsNullOrWhiteSpace(expectedOwner) ||
+                string.Equals(expectedOwner, AccountSession.LocalAdminPlayerId, StringComparison.Ordinal))
+            {
+                report.LastError = items.Count > 0 ? "OWNER_MISMATCH" : string.Empty;
+                return report;
+            }
+
             long nowTicks = NormalizeUtcTicks(utcNow);
             bool dirty = false;
             int index = 0;
@@ -136,6 +169,15 @@ namespace LightSouls.Account
                 DailyQueuedSubmission entry = items[index];
                 if (entry == null || entry.nextAttemptUtcTicks > nowTicks)
                 {
+                    index++;
+                    continue;
+                }
+
+                // Preserve entries belonging to another account or lacking an owner stamp without submitting or deleting.
+                if (string.IsNullOrEmpty(entry.ownerPlayerId) ||
+                    !string.Equals(entry.ownerPlayerId, expectedOwner, StringComparison.Ordinal))
+                {
+                    report.SkippedWrongOwner++;
                     index++;
                     continue;
                 }
@@ -283,6 +325,9 @@ namespace LightSouls.Account
             var wrapper = new DailySubmissionQueueFile
             {
                 version = 1,
+                ownerPlayerId = !string.IsNullOrWhiteSpace(this.ownerPlayerId)
+                    ? this.ownerPlayerId
+                    : (items.Count > 0 ? (items[0].ownerPlayerId ?? string.Empty) : string.Empty),
                 items = items
             };
 

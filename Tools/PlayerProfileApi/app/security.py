@@ -10,6 +10,8 @@ from jwt import ExpiredSignatureError, InvalidTokenError
 
 # Sử dụng Argon2id (mặc định của argon2-cffi, salt ngẫu nhiên riêng cho từng mật khẩu)
 _password_hasher = PasswordHasher(type=Type.ID)
+# Pre-computed dummy hash to equalize login timing when username does not exist
+DUMMY_PASSWORD_HASH = _password_hasher.hash("light-souls-dummy-timing-equalization-value")
 
 
 class TokenVerificationError(Exception):

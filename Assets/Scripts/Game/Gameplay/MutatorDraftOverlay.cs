@@ -24,6 +24,8 @@ namespace LightSouls.Game.Gameplay
         private Action<AscensionMutatorId> _onPicked;
         private Action _onExtract;
         private bool _isOpen;
+        private float _timeScaleBeforeOpen = 1f;
+        private bool _hasCapturedTimeScale;
 
         public bool IsOpen => _isOpen;
         public int RenderedCardCount => _displayedIds.Count;
@@ -80,6 +82,13 @@ namespace LightSouls.Game.Gameplay
                 if (_firstButton == null) _firstButton = btn;
             }
 
+            if (!_isOpen)
+            {
+                _timeScaleBeforeOpen = Time.timeScale;
+                _hasCapturedTimeScale = true;
+                Time.timeScale = 0f;
+            }
+
             _canvas.gameObject.SetActive(true);
             _isOpen = true;
             BackButtonStack.Push(this, HandleExtract);
@@ -106,6 +115,11 @@ namespace LightSouls.Game.Gameplay
             {
                 _canvas.gameObject.SetActive(false);
             }
+            if (_hasCapturedTimeScale)
+            {
+                Time.timeScale = _timeScaleBeforeOpen;
+                _hasCapturedTimeScale = false;
+            }
             _onPicked = null;
             _onExtract = null;
         }
@@ -116,6 +130,11 @@ namespace LightSouls.Game.Gameplay
             {
                 _isOpen = false;
                 BackButtonStack.Remove(this);
+            }
+            if (_hasCapturedTimeScale)
+            {
+                Time.timeScale = _timeScaleBeforeOpen;
+                _hasCapturedTimeScale = false;
             }
         }
 

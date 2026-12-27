@@ -17,6 +17,8 @@ namespace LightSouls.Combat.Runes
         public const float DefaultExposeMultiplier = 1.25f;
 
         private static readonly List<BossEnemy> ActiveBosses = new List<BossEnemy>(4);
+        private static SafeHitStopController _cachedHitStop;
+        private static TraumaCameraShaker _cachedShaker;
         private static bool _sceneHooked;
 
         public static event Action<BossEnemy, RuneGlyph> ClashResolved;
@@ -25,6 +27,8 @@ namespace LightSouls.Combat.Runes
         private static void Reset()
         {
             ActiveBosses.Clear();
+            _cachedHitStop = null;
+            _cachedShaker = null;
             ClashResolved = null;
             if (_sceneHooked)
             {
@@ -49,6 +53,8 @@ namespace LightSouls.Combat.Runes
         private static void HandleSceneUnloaded(Scene scene)
         {
             PruneInvalidBosses();
+            _cachedHitStop = null;
+            _cachedShaker = null;
         }
 
         public static void RegisterBoss(BossEnemy boss)
@@ -166,16 +172,22 @@ namespace LightSouls.Combat.Runes
 
                 clashedBoss = candidate;
 
-                SafeHitStopController hitStop = UnityEngine.Object.FindAnyObjectByType<SafeHitStopController>();
-                if (hitStop != null)
+                if (_cachedHitStop == null)
                 {
-                    hitStop.TriggerHitStop(0.075f);
+                    _cachedHitStop = UnityEngine.Object.FindAnyObjectByType<SafeHitStopController>();
+                }
+                if (_cachedHitStop != null)
+                {
+                    _cachedHitStop.TriggerHitStop(0.075f);
                 }
 
-                TraumaCameraShaker shaker = UnityEngine.Object.FindAnyObjectByType<TraumaCameraShaker>();
-                if (shaker != null)
+                if (_cachedShaker == null)
                 {
-                    shaker.AddTrauma(0.85f);
+                    _cachedShaker = UnityEngine.Object.FindAnyObjectByType<TraumaCameraShaker>();
+                }
+                if (_cachedShaker != null)
+                {
+                    _cachedShaker.AddTrauma(0.85f);
                 }
 
                 Vector3 bossPos = candidate.transform.position;

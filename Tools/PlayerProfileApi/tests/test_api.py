@@ -476,3 +476,74 @@ def test_player_save_coins_items_materials_and_isolation(tmp_path: Path) -> None
         assert reloaded.json()["saveVersion"] == 2
         assert reloaded.json()["inventorySlots"] == payload_a["inventorySlots"]
 
+
+def test_save_version_jump_rejected_and_display_name_sanitized(tmp_path: Path) -> None:
+    transport = InMemoryAdafruitTransport()
+    app, _, _ = build_test_app(tmp_path, transport=transport)
+    with TestClient(app) as client:
+        for bad_name in ("<script>alert(1)</script>", "hero>one", "line1\nline2", "tab\there"):
+            bad = client.post(
+                "/auth/register",
+                json={"username": "safe_user", "password": "Password123!", "displayName": bad_name},
+            )
+            assert bad.status_code == 422, f"Expected 422 for {bad_name!r}"
+
+        reg = client.post(
+            "/auth/register",
+            json={"username": "occ_user", "password": "Password123!", "displayName": "OCC User"},
+        )
+        assert reg.status_code == 201
+        tok = client.post("/auth/login", json={"username": "occ_user", "password": "Password123!"}).json()["accessToken"]
+        hdr = {"Authorization": f"Bearer {tok}"}
+
+        jump = client.put("/me/save", headers=hdr, json={"coins": 10, "inventorySlots": [], "saveVersion": 5})
+        assert jump.status_code == 409
+        assert jump.json()["error"]["code"] == "SAVE_VERSION_CONFLICT"
+
+
+def test_register_rate_limit_and_login_ip_not_reset_on_success(tmp_path: Path) -> None:
+    transport = InMemoryAdafruitTransport()
+    settings = Settings(
+        ADAFRUIT_IO_USERNAME="test_aio_user",
+        ADAFRUIT_IO_KEY="aio_test_secret_key_12345",
+        JWT_SECRET="unit-test-jwt-secret-key-at-least-32-chars",
+        SQLITE_DB_PATH=str(tmp_path / "sec.db"),
+    )
+    aio = AdafruitIOClient(
+        username=settings.adafruit_io_username,
+        api_key=settings.adafruit_io_key,
+        base_url=settings.adafruit_io_base_url,
+        timeout_seconds=2.0,
+        configured=True,
+        transport=transport,
+    )
+    app = create_app(
+        custom_settings=settings,
+        custom_adafruit=aio,
+        custom_rate_limiter=LoginRateLimiter(max_attempts=2, window_seconds=60),
+        custom_register_rate_limiter=LoginRateLimiter(max_attempts=2, window_seconds=60),
+    )
+    with TestClient(app) as client:
+        assert client.post(
+            "/auth/register",
+            json={"username": "u_one", "password": "Password123!", "displayName": "One"},
+        ).status_code == 201
+        assert client.post(
+            "/auth/register",
+            json={"username": "u_two", "password": "Password123!", "displayName": "Two"},
+        ).status_code == 201
+        reg_rl = client.post(
+            "/auth/register",
+            json={"username": "u_three", "password": "Password123!", "displayName": "Three"},
+        )
+        assert reg_rl.status_code == 429
+        assert reg_rl.json()["error"]["code"] == "TOO_MANY_REGISTER_ATTEMPTS"
+
+        # 1 failed attempt + 1 valid login MUST NOT reset ip_key failure count.
+        assert client.post("/auth/login", json={"username": "u_one", "password": "WrongPassword"}).status_code == 401
+        assert client.post("/auth/login", json={"username": "u_two", "password": "Password123!"}).status_code == 200
+        assert client.post("/auth/login", json={"username": "u_one", "password": "WrongPassword"}).status_code == 401
+        blocked = client.post("/auth/login", json={"username": "u_two", "password": "Password123!"})
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "TOO_MANY_LOGIN_ATTEMPTS"
+

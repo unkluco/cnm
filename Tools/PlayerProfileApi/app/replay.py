@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 import hashlib
 import hmac
 import re
@@ -27,7 +27,18 @@ EVENT_RUN_ENDED = 7
 MIN_EVENT_KIND = EVENT_RUN_START
 MAX_EVENT_KIND = EVENT_RUN_ENDED
 MIN_TICKS_PER_ROOM_CLEAR = 10
+MAX_ROOMS_PER_RUN = 128
 MAX_BOSSES_PER_RUN = 10
+MAX_ENEMIES_PER_RUN = 5000
+MAX_HP_VALUE = 10000
+
+# Authoritative server-side scoring formula constants (experimental until full simulation replay exists)
+SCORE_PER_ROOM_CLEARED = 100
+SCORE_PER_ENEMY_DEFEATED = 25
+SCORE_PER_BOSS_DEFEATED = 500
+SCORE_VICTORY_BONUS = 300
+SCORE_MAX_HP_BONUS = 200
+VERIFICATION_MODE = "experimental_server_recomputed"
 
 _UTC_DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -42,6 +53,8 @@ class ReplayVerificationResult:
     events_count: int
     checkpoints_count: int
     final_digest: str
+    computed_score: int = 0
+    verification_mode: str = VERIFICATION_MODE
 
 
 def _is_strict_int(value: object) -> bool:
@@ -115,6 +128,8 @@ def verify_daily_replay(
     payload: dict,
     expected_utc_day: str | None = None,
     raw_byte_length: int | None = None,
+    server_utc_day: str | None = None,
+    grace_days: int = 1,
 ) -> ReplayVerificationResult:
     if raw_byte_length is not None:
         if not _is_strict_int(raw_byte_length) or raw_byte_length < 0 or raw_byte_length > MAX_PAYLOAD_BYTES:
@@ -138,6 +153,16 @@ def verify_daily_replay(
         if not _is_valid_utc_day(expected_utc_day) or utc_day != expected_utc_day:
             return _reject("utcDay does not match expected daily run date.", utc_day=utc_day)
 
+    if server_utc_day is not None:
+        if not _is_valid_utc_day(server_utc_day):
+            return _reject("Invalid server UTC day.", utc_day=utc_day)
+        run_date = date.fromisoformat(utc_day)
+        srv_date = date.fromisoformat(server_utc_day)
+        if run_date > srv_date:
+            return _reject("utcDay cannot be in the future.", utc_day=utc_day)
+        if run_date < srv_date - timedelta(days=max(0, grace_days)):
+            return _reject("utcDay is outside the allowed submission window.", utc_day=utc_day)
+
     seed = payload.get("seed")
     expected_seed = derive_daily_seed(utc_day)
     if not _is_strict_int(seed) or seed <= 0 or seed != expected_seed:
@@ -159,6 +184,8 @@ def verify_daily_replay(
     checkpoints = payload.get("checkpoints")
     if not isinstance(events, list) or len(events) > MAX_EVENTS:
         return _reject("Replay events list is invalid or exceeds limit.", utc_day=utc_day, seed=seed)
+    if len(events) == 0:
+        return _reject("Replay events must not be empty.", utc_day=utc_day, seed=seed)
     if not isinstance(checkpoints, list) or len(checkpoints) > MAX_CHECKPOINTS:
         return _reject("Replay checkpoints list is invalid or exceeds limit.", utc_day=utc_day, seed=seed)
 
@@ -177,7 +204,13 @@ def verify_daily_replay(
 
     last_event_tick = 0
     room_start_tick: int | None = None
+    active_room_index: int | None = None
+    run_ended_seen = False
+    victory = False
     bosses_defeated = 0
+    enemies_defeated = 0
+    room_cleared_events: list[tuple[int, int]] = []
+
     for idx, ev in enumerate(events):
         if not isinstance(ev, dict):
             return _reject("Event entry must be an object.", utc_day, seed, events_count, checkpoints_count, final_digest)
@@ -195,22 +228,60 @@ def verify_daily_replay(
         if kind < MIN_EVENT_KIND or kind > MAX_EVENT_KIND:
             return _reject("Unknown replay event kind.", utc_day, seed, events_count, checkpoints_count, final_digest)
 
-        if kind == EVENT_RUN_START or kind == EVENT_ROOM_ENTERED:
+        if run_ended_seen:
+            return _reject("Events are not allowed after RunEnded.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+        if idx == 0 and kind != EVENT_RUN_START:
+            return _reject("First event must be RunStart.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+        if idx > 0 and kind == EVENT_RUN_START:
+            return _reject("Replay must contain exactly one RunStart event.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+        if kind == EVENT_ROOM_ENTERED:
+            if arg0 < 0:
+                return _reject("RoomEntered roomIndex must be non-negative.", utc_day, seed, events_count, checkpoints_count, final_digest)
             room_start_tick = tick
+            active_room_index = arg0
         elif kind == EVENT_ROOM_CLEARED:
-            if room_start_tick is None or (tick - room_start_tick) < MIN_TICKS_PER_ROOM_CLEAR:
-                return _reject("RoomCleared occurred too quickly or without RoomEntered.", utc_day, seed, events_count, checkpoints_count, final_digest)
+            if (
+                room_start_tick is None
+                or active_room_index is None
+                or arg0 != active_room_index
+                or (tick - room_start_tick) < MIN_TICKS_PER_ROOM_CLEAR
+            ):
+                return _reject("RoomCleared occurred too quickly, without RoomEntered, or with mismatched roomIndex.", utc_day, seed, events_count, checkpoints_count, final_digest)
+            room_cleared_events.append((tick, arg0))
             room_start_tick = None
+            active_room_index = None
+        elif kind == EVENT_ENEMY_DEFEATED:
+            enemies_defeated += 1
         elif kind == EVENT_BOSS_DEFEATED:
             bosses_defeated += 1
+        elif kind == EVENT_RUN_ENDED:
+            run_ended_seen = True
+            victory = arg0 == 1
 
         last_event_tick = tick
 
+    if not run_ended_seen:
+        return _reject("Replay must end with a RunEnded event.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+    rooms_cleared = len(room_cleared_events)
+    if rooms_cleared > MAX_ROOMS_PER_RUN:
+        return _reject("RoomCleared count exceeds plausibility bound.", utc_day, seed, events_count, checkpoints_count, final_digest)
     if bosses_defeated > MAX_BOSSES_PER_RUN:
         return _reject("BossDefeated count exceeds plausibility bound.", utc_day, seed, events_count, checkpoints_count, final_digest)
+    if enemies_defeated > MAX_ENEMIES_PER_RUN:
+        return _reject("EnemyDefeated count exceeds plausibility bound.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+    if checkpoints_count != rooms_cleared:
+        return _reject("Checkpoints count must match RoomCleared events.", utc_day, seed, events_count, checkpoints_count, final_digest)
 
     prev_hash = compute_genesis_hash(format_version, utc_day, seed)
     last_cp_tick = 0
+    last_room_index = -1
+    last_score = 0
+    last_hp = 0
     max_score = 0
     for idx, cp in enumerate(checkpoints):
         if not isinstance(cp, dict):
@@ -238,8 +309,18 @@ def verify_daily_replay(
         if tick < 0 or (idx > 0 and tick < last_cp_tick):
             return _reject("Checkpoint ticks must be non-negative and monotonic.", utc_day, seed, events_count, checkpoints_count, final_digest)
 
-        if room_index < 0 or hp < 0 or score < 0:
-            return _reject("Checkpoint values must be non-negative.", utc_day, seed, events_count, checkpoints_count, final_digest)
+        if room_index < 0 or hp < 0 or hp > MAX_HP_VALUE or score < 0:
+            return _reject("Checkpoint values are out of valid bounds.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+        if idx > 0 and room_index <= last_room_index:
+            return _reject("Checkpoint roomIndex must be strictly increasing.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+        if idx > 0 and score < last_score:
+            return _reject("Checkpoint score must be monotonic non-decreasing.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+        ev_tick, ev_room_index = room_cleared_events[idx]
+        if tick != ev_tick or room_index != ev_room_index:
+            return _reject("Checkpoint does not match corresponding RoomCleared event.", utc_day, seed, events_count, checkpoints_count, final_digest)
 
         expected_hash = compute_checkpoint_hash(prev_hash, tick, room_index, hp, score, rng_cursor)
         if not hmac.compare_digest(rolling_hash, expected_hash):
@@ -247,14 +328,27 @@ def verify_daily_replay(
 
         prev_hash = expected_hash
         last_cp_tick = tick
+        last_room_index = room_index
+        last_score = score
+        last_hp = hp
         if score > max_score:
             max_score = score
 
-    max_allowed_score = max(1000, checkpoints_count * 5000)
+    if checkpoints_count > 0 and last_cp_tick > last_event_tick:
+        return _reject("Checkpoint tick exceeds last event tick.", utc_day, seed, events_count, checkpoints_count, final_digest)
+
+    computed_score = (
+        rooms_cleared * SCORE_PER_ROOM_CLEARED
+        + enemies_defeated * SCORE_PER_ENEMY_DEFEATED
+        + bosses_defeated * SCORE_PER_BOSS_DEFEATED
+        + (SCORE_VICTORY_BONUS if victory else 0)
+        + min(last_hp, SCORE_MAX_HP_BONUS)
+    )
+    max_allowed_score = max(computed_score * 2, computed_score + 1000)
     if max_score > max_allowed_score:
         return _reject("Checkpoint score exceeds plausibility bound.", utc_day, seed, events_count, checkpoints_count, final_digest)
 
-    expected_final = compute_final_digest(prev_hash, events_count, last_event_tick if events_count > 0 else 0)
+    expected_final = compute_final_digest(prev_hash, events_count, last_event_tick)
     if not hmac.compare_digest(final_digest, expected_final):
         return _reject("Final digest mismatch.", utc_day, seed, events_count, checkpoints_count, final_digest)
 
@@ -266,4 +360,6 @@ def verify_daily_replay(
         events_count=events_count,
         checkpoints_count=checkpoints_count,
         final_digest=final_digest,
+        computed_score=computed_score,
+        verification_mode=VERIFICATION_MODE,
     )

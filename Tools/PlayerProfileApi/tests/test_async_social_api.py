@@ -126,6 +126,15 @@ def test_daily_ghosts_top5_retention_validation_and_rate_limit() -> None:
             )
             assert resp_bad_b64.status_code == 422
 
+            # Valid base64 >= 24 bytes without LSEC magic header -> 422
+            no_magic_b64 = base64.b64encode(b"NOPE" + b"\x00" * 32).decode("ascii")
+            resp_no_magic = client.post(
+                f"/v1/ghosts/daily/{seed}",
+                headers=h0,
+                json={"score": 500, "durationMs": 10000, "payloadBase64": no_magic_b64},
+            )
+            assert resp_no_magic.status_code == 422
+
             # TTL pruning hides expired rows.
             future = datetime.now(timezone.utc) + timedelta(days=10)
             assert app.state.container.db.get_daily_ghosts(seed, limit=5, now_utc=future) == []

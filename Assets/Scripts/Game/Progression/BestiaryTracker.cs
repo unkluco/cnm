@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using LightSouls.Combat.Bosses;
 using LightSouls.Combat.Enemies;
+using LightSouls.Common;
 using LightSouls.Common.Localization;
 using UnityEngine;
 
@@ -173,6 +174,7 @@ namespace LightSouls.Game.Progression
     public sealed class BestiarySaveState
     {
         public int schemaVersion = 1;
+        public string ownerPlayerId = string.Empty;
         public List<BestiaryKillRecord> kills = new List<BestiaryKillRecord>();
         public string updatedAtUtc = string.Empty;
     }
@@ -187,17 +189,23 @@ namespace LightSouls.Game.Progression
         private const string DefaultFileName = "bestiary_codex.json";
 
         private readonly string _storagePath;
+        private readonly bool _usesDefaultPath;
         private BestiarySaveState _state;
 
         public string StoragePath => _storagePath;
+        public string OwnerPlayerId { get; }
         public BestiarySaveState State => _state;
 
         public event Action<string, BestiaryUnlockTier> EntryTierUnlocked;
 
-        public BestiaryTracker(string storagePath = null)
+        public BestiaryTracker(string storagePath = null, string ownerPlayerId = null)
         {
-            _storagePath = string.IsNullOrWhiteSpace(storagePath)
-                ? Path.Combine(Application.persistentDataPath, DefaultFileName)
+            _usesDefaultPath = string.IsNullOrWhiteSpace(storagePath);
+            OwnerPlayerId = !string.IsNullOrWhiteSpace(ownerPlayerId)
+                ? ownerPlayerId.Trim()
+                : (_usesDefaultPath ? AccountStorageScope.ActivePlayerId : string.Empty);
+            _storagePath = _usesDefaultPath
+                ? AccountStorageScope.GetAccountFilePath(DefaultFileName, OwnerPlayerId)
                 : storagePath;
             _state = Load();
         }
@@ -304,9 +312,14 @@ namespace LightSouls.Game.Progression
 
         private BestiarySaveState Load()
         {
-            if (!File.Exists(_storagePath))
+            if (_usesDefaultPath && AccountStorageScope.IsLocalAdmin)
             {
                 return new BestiarySaveState();
+            }
+
+            if (!File.Exists(_storagePath))
+            {
+                return new BestiarySaveState { ownerPlayerId = OwnerPlayerId };
             }
 
             try
@@ -315,23 +328,27 @@ namespace LightSouls.Game.Progression
                 if (info.Length > MaxFileBytes)
                 {
                     Debug.LogWarning("[BestiaryTracker] Bestiary file exceeded byte limit; resetting.");
-                    return new BestiarySaveState();
+                    return new BestiarySaveState { ownerPlayerId = OwnerPlayerId };
                 }
 
                 string json = File.ReadAllText(_storagePath, Encoding.UTF8);
                 if (string.IsNullOrWhiteSpace(json))
                 {
-                    return new BestiarySaveState();
+                    return new BestiarySaveState { ownerPlayerId = OwnerPlayerId };
                 }
 
                 BestiarySaveState parsed = JsonUtility.FromJson<BestiarySaveState>(json);
                 if (parsed == null)
                 {
-                    return new BestiarySaveState();
+                    return new BestiarySaveState { ownerPlayerId = OwnerPlayerId };
                 }
                 if (parsed.kills == null)
                 {
                     parsed.kills = new List<BestiaryKillRecord>();
+                }
+                if (parsed.ownerPlayerId == null)
+                {
+                    parsed.ownerPlayerId = string.Empty;
                 }
 
                 // Tolerate unknown future IDs without crashing while normalizing counts.
@@ -355,12 +372,22 @@ namespace LightSouls.Game.Progression
             catch (Exception ex)
             {
                 Debug.LogWarning($"[BestiaryTracker] Failed to load bestiary ({ex.GetType().Name}); starting fresh.");
-                return new BestiarySaveState();
+                return new BestiarySaveState { ownerPlayerId = OwnerPlayerId };
             }
         }
 
         private void Save()
         {
+            if (_usesDefaultPath && AccountStorageScope.IsLocalAdmin)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(_state.ownerPlayerId) && !string.IsNullOrEmpty(OwnerPlayerId))
+            {
+                _state.ownerPlayerId = OwnerPlayerId;
+            }
+
             string dir = Path.GetDirectoryName(_storagePath);
             if (!string.IsNullOrEmpty(dir))
             {

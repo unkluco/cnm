@@ -1,8 +1,12 @@
+from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
+from app.replay import MAX_CHECKPOINTS, MAX_EVENTS, VERIFICATION_MODE
+
 
 SCHEMA_VERSION = 1
+MAX_INT32 = 2_147_483_647
 
 
 class RegisterRequest(BaseModel):
@@ -23,6 +27,8 @@ class RegisterRequest(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("displayName must not be blank.")
+        if "<" in cleaned or ">" in cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+            raise ValueError("displayName contains forbidden control or markup characters.")
         return cleaned
 
     @field_validator("password")
@@ -70,10 +76,10 @@ class LoginResponse(BaseModel):
 class PlayerStats(BaseModel):
     """Các chỉ số thống kê tích lũy của người chơi."""
 
-    runsCompleted: StrictInt = Field(default=0, ge=0)
-    dungeonsEntered: StrictInt = Field(default=0, ge=0)
-    combatRoomsCleared: StrictInt = Field(default=0, ge=0)
-    bossesDefeated: StrictInt = Field(default=0, ge=0)
+    runsCompleted: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    dungeonsEntered: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    combatRoomsCleared: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    bossesDefeated: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
 
 
 class UpdateStatsRequest(BaseModel):
@@ -81,10 +87,10 @@ class UpdateStatsRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    runsCompleted: StrictInt = Field(..., ge=0)
-    dungeonsEntered: StrictInt = Field(..., ge=0)
-    combatRoomsCleared: StrictInt = Field(..., ge=0)
-    bossesDefeated: StrictInt = Field(..., ge=0)
+    runsCompleted: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    dungeonsEntered: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    combatRoomsCleared: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    bossesDefeated: StrictInt = Field(..., ge=0, le=MAX_INT32)
 
 
 class PlayerProfileResponse(BaseModel):
@@ -102,7 +108,7 @@ class SaveSlotRecord(BaseModel):
 
     slotKey: str = Field(..., min_length=1, max_length=128)
     itemId: str = Field(..., min_length=1, max_length=128)
-    count: StrictInt = Field(..., ge=1)
+    count: StrictInt = Field(..., ge=1, le=MAX_INT32)
 
 
 class UpdatePlayerSaveRequest(BaseModel):
@@ -110,9 +116,9 @@ class UpdatePlayerSaveRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    coins: StrictInt = Field(..., ge=0)
-    inventorySlots: list[SaveSlotRecord] = Field(default_factory=list)
-    saveVersion: Optional[StrictInt] = Field(default=None, ge=0)
+    coins: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    inventorySlots: list[SaveSlotRecord] = Field(default_factory=list, max_length=256)
+    saveVersion: Optional[StrictInt] = Field(default=None, ge=0, le=MAX_INT32)
 
 
 class PlayerSaveResponse(BaseModel):
@@ -155,35 +161,35 @@ class ErrorResponse(BaseModel):
 class ReplayEventRecord(BaseModel):
     """Một sự kiện trong nhật ký replay của lượt chơi."""
 
-    tick: StrictInt
-    kind: StrictInt
-    arg0: StrictInt = 0
-    arg1: StrictInt = 0
+    tick: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    kind: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    arg0: StrictInt = Field(default=0, ge=-MAX_INT32, le=MAX_INT32)
+    arg1: StrictInt = Field(default=0, ge=-MAX_INT32, le=MAX_INT32)
 
 
 class RoomCheckpointRecord(BaseModel):
     """Checkpoint trạng thái phòng gắn chuỗi băm SHA-256."""
 
-    tick: StrictInt
-    roomIndex: StrictInt
-    hp: StrictInt
-    score: StrictInt
-    rngCursor: StrictInt
-    rollingHash: str
+    tick: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    roomIndex: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    hp: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    score: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    rngCursor: StrictInt = Field(..., ge=-MAX_INT32, le=MAX_INT32)
+    rollingHash: str = Field(..., min_length=64, max_length=64)
 
 
 class VerifyDailyReplayRequest(BaseModel):
     """Payload xác thực replay Daily Run gửi từ Unity."""
 
-    formatVersion: StrictInt
-    gameVersion: str = ""
-    saveVersion: StrictInt = 0
-    utcDay: str
-    seed: StrictInt
+    formatVersion: StrictInt = Field(..., ge=0, le=MAX_INT32)
+    gameVersion: str = Field(default="", max_length=64)
+    saveVersion: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    utcDay: str = Field(..., min_length=10, max_length=10)
+    seed: StrictInt = Field(..., ge=0, le=MAX_INT32)
     isDailyRun: bool
-    events: list[ReplayEventRecord] = Field(default_factory=list)
-    checkpoints: list[RoomCheckpointRecord] = Field(default_factory=list)
-    finalDigest: str
+    events: list[ReplayEventRecord] = Field(default_factory=list, max_length=MAX_EVENTS)
+    checkpoints: list[RoomCheckpointRecord] = Field(default_factory=list, max_length=MAX_CHECKPOINTS)
+    finalDigest: str = Field(..., min_length=64, max_length=64)
 
 
 class VerifyDailyReplayResponse(BaseModel):
@@ -196,6 +202,10 @@ class VerifyDailyReplayResponse(BaseModel):
     eventsCount: int
     checkpointsCount: int
     finalDigest: str
+    experimental: bool = True
+    verificationMode: str = VERIFICATION_MODE
+    computedScore: int = 0
+    serverUtcDay: str = ""
 
 
 class SubmitDailyReplayResponse(BaseModel):
@@ -216,6 +226,10 @@ class SubmitDailyReplayResponse(BaseModel):
     isPersonalBest: bool = False
     duplicate: bool = False
     submittedAt: Optional[str] = None
+    experimental: bool = True
+    verificationMode: str = VERIFICATION_MODE
+    computedScore: int = 0
+    serverUtcDay: str = ""
 
 
 class DailyLeaderboardEntryResponse(BaseModel):
@@ -236,13 +250,26 @@ class DailyLeaderboardResponse(BaseModel):
     utcDay: str
     entries: list[DailyLeaderboardEntryResponse] = Field(default_factory=list)
     totalEntries: int
+    experimental: bool = True
+    verificationMode: str = VERIFICATION_MODE
+    serverUtcDay: str = ""
 
 
 class RuneMasteryEntry(BaseModel):
     """Số lần thi triển tích lũy của một cổ ngữ."""
 
     glyphId: str = Field(..., min_length=1, max_length=32)
-    castCount: StrictInt = Field(..., ge=0)
+    castCount: StrictInt = Field(..., ge=0, le=MAX_INT32)
+
+
+class DeviceProgressionCounter(BaseModel):
+    """Bộ đếm G-Counter theo từng thiết bị để cộng dồn tiến trình đa thiết bị."""
+
+    deviceId: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
+    roomsCleared: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    bossesDefeated: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    dailyRunsCompleted: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    runeMastery: list[RuneMasteryEntry] = Field(default_factory=list, max_length=32)
 
 
 class UpdatePlayerProgressionRequest(BaseModel):
@@ -250,12 +277,21 @@ class UpdatePlayerProgressionRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    roomsCleared: StrictInt = Field(default=0, ge=0)
-    bossesDefeated: StrictInt = Field(default=0, ge=0)
-    dailyRunsCompleted: StrictInt = Field(default=0, ge=0)
+    roomsCleared: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    bossesDefeated: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
+    dailyRunsCompleted: StrictInt = Field(default=0, ge=0, le=MAX_INT32)
     runeMastery: list[RuneMasteryEntry] = Field(default_factory=list, max_length=32)
     unlockedAchievementIds: list[str] = Field(default_factory=list, max_length=128)
-    progressionVersion: Optional[StrictInt] = Field(default=None, ge=0)
+    deviceCounters: list[DeviceProgressionCounter] = Field(default_factory=list, max_length=32)
+    progressionVersion: Optional[StrictInt] = Field(default=None, ge=0, le=MAX_INT32)
+
+    @field_validator("unlockedAchievementIds")
+    @classmethod
+    def validate_achievement_ids(cls, values: list[str]) -> list[str]:
+        for aid in values:
+            if not isinstance(aid, str) or len(aid) > 64:
+                raise ValueError("Each achievement ID must be a string of at most 64 characters.")
+        return values
 
 
 class PlayerProgressionResponse(BaseModel):
@@ -268,6 +304,7 @@ class PlayerProgressionResponse(BaseModel):
     dailyRunsCompleted: int = 0
     runeMastery: list[RuneMasteryEntry] = Field(default_factory=list)
     unlockedAchievementIds: list[str] = Field(default_factory=list)
+    deviceCounters: list[DeviceProgressionCounter] = Field(default_factory=list)
     hasProgression: bool = False
     progressionVersion: int = 0
     updatedAt: Optional[str] = None
@@ -302,14 +339,25 @@ class TelemetryEventItem(BaseModel):
             raise ValueError(f"Unsupported telemetry eventType: {value}")
         return value
 
+    @field_validator("occurredAtUtc")
+    @classmethod
+    def validate_occurred_at_utc(cls, value: str) -> str:
+        if not value:
+            return value
+        try:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("occurredAtUtc must be empty or a valid ISO-8601 timestamp.") from exc
+        return value
+
 
 class TelemetryBatchRequest(BaseModel):
     """Batch sự kiện telemetry giới hạn <= 50 sự kiện."""
 
     model_config = ConfigDict(extra="forbid")
 
-    sessionId: str = Field(..., min_length=1, max_length=64)
-    clientVersion: str = Field(default="1.0.0", max_length=32)
+    sessionId: str = Field(..., min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]{1,64}$")
+    clientVersion: str = Field(default="1.0.0", max_length=32, pattern=r"^[a-zA-Z0-9_.+-]{1,32}$")
     events: list[TelemetryEventItem] = Field(..., min_length=1, max_length=50)
 
 
@@ -385,6 +433,8 @@ class UploadDailyGhostRequest(BaseModel):
             raise ValueError("payloadBase64 must be valid base64.") from exc
         if len(decoded) < 24 or len(decoded) > 16384:
             raise ValueError("Decoded ghost payload must be between 24 and 16384 bytes.")
+        if not decoded.startswith(b"LSEC"):
+            raise ValueError("Decoded ghost payload must start with LSEC magic header.")
         return cleaned
 
 

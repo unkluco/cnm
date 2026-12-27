@@ -103,3 +103,111 @@ def test_progression_roundtrip_monotonic_merge_and_occ_conflict(tmp_path: Path) 
         assert other.status_code == 200
         assert other.json()["hasProgression"] is False
         assert other.json()["roomsCleared"] == 0
+
+
+def test_progression_gcounter_multidevice_merge_and_version_jump_rejected(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        tok = _register_and_login(client, "player_gcounter")
+        hdr = {"Authorization": f"Bearer {tok}"}
+
+        # Legacy baseline of 10 rooms cleared (stored into "_legacy" bucket on merge).
+        base = client.put(
+            "/v1/me/progression",
+            headers=hdr,
+            json={
+                "roomsCleared": 10,
+                "bossesDefeated": 2,
+                "dailyRunsCompleted": 1,
+                "runeMastery": [{"glyphId": "slash", "castCount": 10}],
+                "progressionVersion": 0,
+            },
+        )
+        assert base.status_code == 200
+        assert base.json()["roomsCleared"] == 10
+        assert base.json()["progressionVersion"] == 1
+
+        # Version jump (expected_version > current_version) must be rejected with 409.
+        jump = client.put(
+            "/v1/me/progression",
+            headers=hdr,
+            json={"roomsCleared": 11, "progressionVersion": 99},
+        )
+        assert jump.status_code == 409
+        assert jump.json()["error"]["code"] == "PROGRESSION_VERSION_CONFLICT"
+
+        # Device A reports +3 on top of baseline 10.
+        dev_a = client.put(
+            "/v1/me/progression",
+            headers=hdr,
+            json={
+                "roomsCleared": 13,
+                "deviceCounters": [
+                    {
+                        "deviceId": "devA",
+                        "roomsCleared": 3,
+                        "bossesDefeated": 1,
+                        "dailyRunsCompleted": 0,
+                        "runeMastery": [{"glyphId": "slash", "castCount": 3}],
+                    }
+                ],
+                "progressionVersion": 1,
+            },
+        )
+        assert dev_a.status_code == 200
+        assert dev_a.json()["roomsCleared"] == 13
+        assert dev_a.json()["bossesDefeated"] == 3
+        assert dev_a.json()["progressionVersion"] == 2
+
+        # Device B reports +4 on top of baseline 10 -> merged total MUST be 10 + 3 + 4 = 17.
+        dev_b = client.put(
+            "/v1/me/progression",
+            headers=hdr,
+            json={
+                "roomsCleared": 14,
+                "deviceCounters": [
+                    {
+                        "deviceId": "devB",
+                        "roomsCleared": 4,
+                        "bossesDefeated": 0,
+                        "dailyRunsCompleted": 2,
+                        "runeMastery": [{"glyphId": "slash", "castCount": 4}],
+                    }
+                ],
+                "progressionVersion": 2,
+            },
+        )
+        assert dev_b.status_code == 200
+        body = dev_b.json()
+        assert body["roomsCleared"] == 17
+        assert body["bossesDefeated"] == 3
+        assert body["dailyRunsCompleted"] == 3
+        mastery = {m["glyphId"]: m["castCount"] for m in body["runeMastery"]}
+        assert mastery["slash"] == 17
+        assert body["progressionVersion"] == 3
+
+        # Idempotent retry from devA does not double-count.
+        retry = client.put(
+            "/v1/me/progression",
+            headers=hdr,
+            json={
+                "roomsCleared": 13,
+                "deviceCounters": [
+                    {
+                        "deviceId": "devA",
+                        "roomsCleared": 3,
+                        "bossesDefeated": 1,
+                        "dailyRunsCompleted": 0,
+                        "runeMastery": [{"glyphId": "slash", "castCount": 3}],
+                    }
+                ],
+                "progressionVersion": 3,
+            },
+        )
+        assert retry.status_code == 200
+        assert retry.json()["roomsCleared"] == 17
+        assert retry.json()["progressionVersion"] == 4
+        assert {dc["deviceId"]: dc["roomsCleared"] for dc in retry.json()["deviceCounters"]} == {
+            "_legacy": 10,
+            "devA": 3,
+            "devB": 4,
+        }

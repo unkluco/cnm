@@ -17,7 +17,8 @@ namespace LightSouls.Combat.UI
         private static RuneClassifier classifier;
         private static bool warmingStarted;
         public static bool Busy=>classifier!=null&&classifier.Busy;
-        public static RuneClassifier Get()=>classifier??=new RuneClassifier();
+        public static bool IsFloat16Quantized=>classifier!=null&&classifier.IsFloat16Quantized;
+        public static RuneClassifier Get()=>classifier??=new RuneClassifier(RuneBackend.Auto,true);
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void Reset()
@@ -64,10 +65,15 @@ namespace LightSouls.Combat.UI
         private RuneGesturePad pad;
         private readonly Card[] cards=new Card[RuneSkillCatalog.SkillsPerWeapon];
         private bool flexible,processing,hadSurface;
-        private bool useOpenSetProfile,openSetProfileAttempted;
+        private bool useOpenSetProfile=true,openSetProfileAttempted;
         private LoadedOpenSetProfile loadedOpenSetProfile;
+        private bool personalSigilAttempted;
+        private PersonalSigilRecord enrolledPersonalSigil;
         private float messageUntil,lastRefresh,nextLiveHintTime;
         private string lastLiveHintTitle=string.Empty;
+        private int lastClashTenths=-1;
+        private RuneGlyph lastClashGlyph;
+        private bool lastClashShown,lastIdleBusyShown;
         private int requestToken,pendingRevision;
         private WeaponDataSO pendingWeapon;
         private bool pendingCanceled;
@@ -81,6 +87,7 @@ namespace LightSouls.Combat.UI
             public RawImage Glyph;
             public Text Name,Cooldown;
             public RuneSkill Skill;
+            public int LastCooldownTenths=-1;
         }
 
         private PlayerCombat Combat=>player!=null?player.Combat:null;
@@ -94,10 +101,15 @@ namespace LightSouls.Combat.UI
         public bool LastCastSucceeded{get;private set;}
         public bool UseOpenSetProfile=>useOpenSetProfile;
         public bool OpenSetProfileActive=>useOpenSetProfile&&loadedOpenSetProfile.IsValid;
+        public bool IsFloat16Quantized=>RuneInferenceRuntime.Get().IsFloat16Quantized;
         public float Threshold=>flexible?RuneRecognitionDefaults.FlexibleThreshold:RuneRecognitionDefaults.StrictThreshold;
         public bool CanBeginStroke=>Combat!=null&&Combat.RuneInputReady&&!processing&&!RuneInferenceRuntime.Busy;
 
-        private void Awake(){ActiveInstance=this;}
+        private void Awake()
+        {
+            ActiveInstance=this;
+            if(useOpenSetProfile)EnsureOpenSetProfileLoaded();
+        }
         private void OnEnable(){ActiveInstance=this;}
 
         public void SetOpenSetProfileEnabled(bool enabled)
@@ -119,6 +131,20 @@ namespace LightSouls.Combat.UI
             return loadedOpenSetProfile.IsValid;
         }
 
+        private bool EnsurePersonalSigilLoaded()
+        {
+            if(enrolledPersonalSigil!=null&&enrolledPersonalSigil.IsValid)return true;
+            if(personalSigilAttempted)return false;
+            personalSigilAttempted=true;
+            var store=new PersonalSigilStore();
+            if(store.TryLoad(out var record,out _))
+            {
+                enrolledPersonalSigil=record;
+                return true;
+            }
+            return false;
+        }
+
         private static string FormatFeedbackText(RuneFeedbackMessage fb)=>
             string.IsNullOrEmpty(fb.Hint)?fb.Title:fb.Title+" · "+fb.Hint;
 
@@ -133,6 +159,7 @@ namespace LightSouls.Combat.UI
 
         private void Build(GameObject attack,Text attackLabel,RectTransform dashButton,RectTransform interactButton)
         {
+            if(useOpenSetProfile)EnsureOpenSetProfileLoaded();
             useButton=attack;useLabel=attackLabel;interact=interactButton;
             useRect=attack!=null?attack.transform as RectTransform:null;
             useIcon=attack!=null?attack.transform.Find("Icon")?.GetComponent<Image>():null;
@@ -270,12 +297,22 @@ namespace LightSouls.Combat.UI
                 pad.ClearInk();
                 if(RuneClashController.HasActiveClashWindow(out _,out RuneGlyph clashGlyph,out float rem))
                 {
-                    status.text=LocalizationService.Format("combat.clash.prompt","PHÁ ẤN: Vẽ {0} ({1:0.0}s)",RuneGlyphs.Name(clashGlyph),rem);
-                    status.color=DarkFantasyTheme.Gold;
+                    int clashTenths=Mathf.RoundToInt(rem*10f);
+                    if(!lastClashShown||lastClashGlyph!=clashGlyph||lastClashTenths!=clashTenths)
+                    {
+                        lastClashShown=true;lastClashGlyph=clashGlyph;lastClashTenths=clashTenths;
+                        status.text=LocalizationService.Format("combat.clash.prompt","PHÁ ẤN: Vẽ {0} ({1:0.0}s)",RuneGlyphs.Name(clashGlyph),rem);
+                        status.color=DarkFantasyTheme.Gold;
+                    }
                 }
                 else
                 {
-                    status.text=RuneInferenceRuntime.Busy?"Đang chuẩn bị cổ ngữ…":"Vẽ một nét theo mẫu";status.color=DarkFantasyTheme.Muted;
+                    bool busy=RuneInferenceRuntime.Busy;
+                    if(lastClashShown||lastIdleBusyShown!=busy||string.IsNullOrEmpty(status.text))
+                    {
+                        lastClashShown=false;lastClashTenths=-1;lastIdleBusyShown=busy;
+                        status.text=busy?"Đang chuẩn bị cổ ngữ…":"Vẽ một nét theo mẫu";status.color=DarkFantasyTheme.Muted;
+                    }
                 }
             }
             if(padHint!=null)padHint.enabled=!pad.HasInk&&!processing;
@@ -313,6 +350,7 @@ namespace LightSouls.Combat.UI
                         card.Frame.color=skill.Form==RuneForm.Dash?DarkFantasyTheme.Action:skill.Basic?new Color32(101,78,48,255):DarkFantasyTheme.Slot;
                         card.Glyph.color=skill.Form==RuneForm.Dash?Teal:Color.white;
                         card.Shade.gameObject.SetActive(false);
+                        card.LastCooldownTenths=-1;
                     }
                     if(!processing&&!pad.IsDrawing)ShowStatus("Vẽ một nét theo mẫu",DarkFantasyTheme.Muted,.2f);
                 }
@@ -324,14 +362,23 @@ namespace LightSouls.Combat.UI
             {
                 var card=cards[i];if(card.Skill==null)continue;
                 float remaining=combat.RuneCooldownRemaining(card.Skill);bool cooling=remaining>.035f;
-                card.Shade.gameObject.SetActive(cooling);
-                if(cooling)card.Cooldown.text=remaining.ToString("0.0")+"s";
+                if(card.Shade.gameObject.activeSelf!=cooling)card.Shade.gameObject.SetActive(cooling);
+                if(cooling)
+                {
+                    int tenths=Mathf.RoundToInt(remaining*10f);
+                    if(tenths!=card.LastCooldownTenths)
+                    {
+                        card.LastCooldownTenths=tenths;
+                        card.Cooldown.text=remaining.ToString("0.0")+"s";
+                    }
+                }
+                else card.LastCooldownTenths=-1;
             }
         }
 
         private void UpdateSensitivity(){if(sensitivityLabel!=null)sensitivityLabel.text=flexible?"THOÁNG":"CHẶT";}
         private void ShowStatus(string message,Color color,float seconds)
-        {status.text=message;status.color=color;messageUntil=Time.unscaledTime+seconds;}
+        {status.text=message;status.color=color;messageUntil=Time.unscaledTime+seconds;lastClashShown=false;lastClashTenths=-1;lastIdleBusyShown=!RuneInferenceRuntime.Busy;}
 
         internal bool TryBeginStroke(out int revision,out WeaponDataSO weapon)
         {
@@ -370,7 +417,7 @@ namespace LightSouls.Combat.UI
         public bool SubmitStroke(IReadOnlyList<Vector2> points)
         {
             if(!TryBeginStroke(out var revision,out var weapon))return false;
-            pad.SetInk(points,Teal);return SubmitStroke(points,revision,weapon);
+            pad.SetInk(points,RuneInkSkinCatalog.ActiveDefinition.GlowColor);return SubmitStroke(points,revision,weapon);
         }
 
         internal bool SubmitStroke(IReadOnlyList<Vector2> points,int revision,WeaponDataSO weapon)
@@ -395,10 +442,12 @@ namespace LightSouls.Combat.UI
         private async void Analyze(IReadOnlyList<Vector2> points,int revision,WeaponDataSO weapon,int token,float threshold,int allowedMask)
         {
             RuneMatch result;
+            PersonalSigilMatchResult sigilResult=default;
             try
             {
                 if(RuneClashController.HasActiveClashWindow(out _,out RuneGlyph clashGlyph,out _))
                     allowedMask|=1<<(int)clashGlyph;
+                RuneClassifier classifier=RuneInferenceRuntime.Get();
                 if(useOpenSetProfile&&EnsureOpenSetProfileLoaded())
                 {
                     RuneV2RecognitionOptions baseOpts=loadedOpenSetProfile.RecommendedOptions;
@@ -406,11 +455,24 @@ namespace LightSouls.Combat.UI
                     openSet.CosineThreshold=threshold;
                     openSet.CosineMargin=RuneRecognitionDefaults.Margin;
                     var options=new RuneV2RecognitionOptions(baseOpts.EnableGeometricPrefilter,baseOpts.MaxGeometricDistance,openSet);
-                    result=await RuneInferenceRuntime.Get().RecognizeAsyncWithPrefilter(points,allowedMask,options,loadedOpenSetProfile.Profile);
+                    result=await classifier.RecognizeAsyncWithPrefilter(points,allowedMask,options,loadedOpenSetProfile.Profile);
                 }
                 else
                 {
-                    result=await RuneInferenceRuntime.Get().RecognizeAsync(points,allowedMask,threshold,RuneRecognitionDefaults.Margin);
+                    result=await classifier.RecognizeAsync(points,allowedMask,threshold,RuneRecognitionDefaults.Margin);
+                }
+                // shortcut: PersonalSigil fallback runs a second encode only when a sigil is enrolled and canonical matching rejects; cache last embedding in RuneClassifier if latency matters.
+                if(!result.Accepted&&
+                    (result.Status==RuneRecognitionStatus.BelowThreshold||result.Status==RuneRecognitionStatus.Ambiguous)&&
+                    EnsurePersonalSigilLoaded())
+                {
+                    var extracted=await classifier.TryExtractEmbeddingAsync(points);
+                    if(extracted.ok)
+                    {
+                        sigilResult=classifier.MatchOrPersonalSigil(
+                            extracted.embedding,allowedMask,threshold,RuneRecognitionDefaults.Margin,
+                            enrolledPersonalSigil,PersonalSigilEnrollment.RuntimeMatchThreshold,result.Milliseconds);
+                    }
                 }
             }
             catch(Exception ex){Debug.LogWarning("Rune recognition unavailable: "+ex.Message);result=new RuneMatch(RuneRecognitionStatus.Unavailable);}
@@ -427,6 +489,18 @@ namespace LightSouls.Combat.UI
                 Color tint=isPerfect?DarkFantasyTheme.Gold:LastCastSucceeded?Accept:Reject;
                 pad.Tint(tint);
                 ShowStatus(LastCastSucceeded?feedback+" · Khớp "+Mathf.RoundToInt(result.Score*100)+"%":feedback,tint,1.35f);
+                lastRefresh=0;Refresh(false);
+                return;
+            }
+            if(sigilResult.IsPersonalSigil)
+            {
+                GameObject owner=player!=null?player.gameObject:gameObject;
+                bool triggered=PersonalSigilStore.TryTriggerPersonalSigil(owner,sigilResult.Record,sigilResult.PersonalScore,out float cdRemaining);
+                LastCastSucceeded=triggered;
+                Color tint=triggered?DarkFantasyTheme.Gold:Reject;
+                string label=string.IsNullOrEmpty(sigilResult.Record.sigilName)?"Ấn Cá Nhân":sigilResult.Record.sigilName;
+                pad.Tint(tint);
+                ShowStatus(triggered?label+" · Khớp "+Mathf.RoundToInt(sigilResult.PersonalScore*100)+"%":label+" · Hồi "+cdRemaining.ToString("0.0")+"s",tint,1.35f);
                 lastRefresh=0;Refresh(false);
                 return;
             }
@@ -461,7 +535,7 @@ namespace LightSouls.Combat.UI
         {
             if(e.button!=PointerEventData.InputButton.Left||IsDrawing||!owner.TryBeginStroke(out int revision,out var weapon))return;
             pointerId=e.pointerId;Revision=revision;Weapon=weapon;IsDrawing=true;points.Clear();
-            ink.color=new Color32(117,232,217,255);Append(e);
+            ink.color=RuneInkSkinCatalog.ActiveDefinition.GlowColor;Append(e);
         }
         public void OnDrag(PointerEventData e)
         {if(IsDrawing&&e.pointerId==pointerId){if(owner.CanContinueStroke(Revision,Weapon))Append(e);else Cancel();}}

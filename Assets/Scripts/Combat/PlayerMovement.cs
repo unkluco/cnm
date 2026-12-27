@@ -73,6 +73,7 @@ namespace LightSouls.Combat
         [SerializeField] private Transform rightLeg;
 
         private CharacterController _controller;
+        private Camera _mainCamera;
         private Vector2 _inputVector;
         private Vector3 _velocity;
         private bool _isInputActive = true;
@@ -260,8 +261,8 @@ namespace LightSouls.Combat
             }
 
             float scanSq = PerfectDashScanRadius * PerfectDashScanRadius;
-            ArcaneTelegraph[] telegraphs = FindObjectsByType<ArcaneTelegraph>(FindObjectsSortMode.None);
-            for (int i = 0; i < telegraphs.Length; i++)
+            var telegraphs = ArcaneTelegraph.Active;
+            for (int i = telegraphs.Count - 1; i >= 0; i--)
             {
                 ArcaneTelegraph telegraph = telegraphs[i];
                 if (telegraph == null || telegraph.Style != TelegraphStyle.Danger || !telegraph.IsVisible) continue;
@@ -393,12 +394,17 @@ namespace LightSouls.Combat
 
         private Vector3 InputToWorldDirection(Vector2 input)
         {
-            if (!CameraRelativeMovement || Camera.main == null)
+            if (!CameraRelativeMovement)
+            {
+                return new Vector3(input.x, 0f, input.y);
+            }
+            if (_mainCamera == null) _mainCamera = Camera.main;
+            if (_mainCamera == null)
             {
                 return new Vector3(input.x, 0f, input.y);
             }
 
-            Transform cam = Camera.main.transform;
+            Transform cam = _mainCamera.transform;
             Vector3 forward = cam.forward;
             forward.y = 0f;
             if (forward.sqrMagnitude < 0.0001f)

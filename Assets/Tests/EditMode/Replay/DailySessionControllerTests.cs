@@ -138,6 +138,8 @@ namespace LightSouls.Replay.Tests
             var queue = new DailySubmissionQueue(_queuePath);
             _controller = new DailyRunSessionController(api, queue, utcClock: () => fixedUtc, autoFlushOnLogin: true);
 
+            // Model authenticated p1 whose token expired offline during the run.
+            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "expired-token", DateTime.UtcNow.AddMinutes(-5));
             RecordSampleRun(_controller);
             DailyRunCompletionResult result = await _controller.CompleteAndSubmitAsync(20, true);
 
@@ -146,6 +148,7 @@ namespace LightSouls.Replay.Tests
             Assert.IsTrue(result.QueuedOffline);
             Assert.AreEqual(0, api.SubmitCalls);
             Assert.AreEqual(1, queue.Count);
+            Assert.AreEqual("p1", queue.Items[0].ownerPlayerId);
 
             AccountSession.SetSessionForTesting("p1", "hero", "Hero", "relogin-token", DateTime.UtcNow.AddHours(1));
 
@@ -159,6 +162,63 @@ namespace LightSouls.Replay.Tests
             Assert.AreEqual(1, api.SubmitCalls);
             Assert.AreEqual("relogin-token", api.LastToken);
             Assert.AreEqual(0, queue.Count);
+        }
+
+        [Test]
+        public async Task CrossAccountIsolation_P1QueuedItemNotSubmittedByP2_FlushesWhenP1Returns()
+        {
+            var fixedUtc = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+            var api = new FakeProfileApi();
+            var queue = new DailySubmissionQueue(_queuePath);
+            _controller = new DailyRunSessionController(api, queue, utcClock: () => fixedUtc, autoFlushOnLogin: true);
+
+            AccountSession.SetSessionForTesting("p1", "hero1", "Hero 1", "expired-tok", DateTime.UtcNow.AddMinutes(-5));
+            RecordSampleRun(_controller);
+            DailyRunCompletionResult completion = await _controller.CompleteAndSubmitAsync(20, true);
+            Assert.IsTrue(completion.QueuedOffline);
+            Assert.AreEqual(1, queue.Count);
+            Assert.AreEqual("p1", queue.Items[0].ownerPlayerId);
+
+            // p2 logs in: must NOT submit or delete p1's queued run.
+            AccountSession.SetSessionForTesting("p2", "hero2", "Hero 2", "p2-tok", DateTime.UtcNow.AddHours(1));
+            DailyQueueFlushReport p2Report = await _controller.FlushPendingAsync();
+            Assert.AreEqual(0, api.SubmitCalls);
+            Assert.AreEqual(0, p2Report.Submitted);
+            Assert.AreEqual(1, p2Report.SkippedWrongOwner);
+            Assert.AreEqual(1, queue.Count);
+
+            // p1 logs back in: auto-flushes p1's run.
+            AccountSession.SetSessionForTesting("p1", "hero1", "Hero 1", "p1-relogin-tok", DateTime.UtcNow.AddHours(1));
+            int waitedMs = 0;
+            while (queue.Count > 0 && waitedMs < 2000)
+            {
+                await Task.Delay(25);
+                waitedMs += 25;
+            }
+
+            Assert.AreEqual(1, api.SubmitCalls);
+            Assert.AreEqual("p1-relogin-tok", api.LastToken);
+            Assert.AreEqual(0, queue.Count);
+        }
+
+        [Test]
+        public async Task LocalAdminRun_NeverEnqueues()
+        {
+            var fixedUtc = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+            var api = new FakeProfileApi();
+            var queue = new DailySubmissionQueue(_queuePath);
+            _controller = new DailyRunSessionController(api, queue, utcClock: () => fixedUtc, autoFlushOnLogin: false);
+
+            AccountSession.SetLocalAdminSession();
+            RecordSampleRun(_controller);
+            DailyRunCompletionResult result = await _controller.CompleteAndSubmitAsync(20, true);
+
+            Assert.IsTrue(result.Completed);
+            Assert.IsFalse(result.Submitted);
+            Assert.IsFalse(result.QueuedOffline);
+            Assert.AreEqual(0, api.SubmitCalls);
+            Assert.AreEqual(0, queue.Count);
+            Assert.AreEqual("LOCAL_ADMIN_SANDBOX", result.ErrorCode);
         }
 
         [Test]

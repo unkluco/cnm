@@ -39,12 +39,36 @@ namespace LightSouls.UI
                 settingsScreen = FindAnyObjectByType<SettingsScreen>(FindObjectsInactive.Include);
             }
 
-            panel.SetActive(false);
-            pauseButton.onClick.AddListener(Pause);
-            resumeButton.onClick.AddListener(Resume);
-            mainMenuButton.onClick.AddListener(SceneLoader.LoadMainMenu);
-            settingsButton.onClick.AddListener(OpenSettings);
-            settingsButton.gameObject.SetActive(settingsScreen != null);
+            if (panel != null)
+            {
+                panel.SetActive(false);
+            }
+            if (pauseButton != null)
+            {
+                pauseButton.onClick.AddListener(Pause);
+            }
+            if (resumeButton != null)
+            {
+                resumeButton.onClick.AddListener(Resume);
+            }
+            if (mainMenuButton != null)
+            {
+                mainMenuButton.onClick.AddListener(SceneLoader.LoadMainMenu);
+            }
+            if (settingsButton != null)
+            {
+                settingsButton.onClick.AddListener(OpenSettings);
+                settingsButton.gameObject.SetActive(settingsScreen != null);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            if (IsPaused)
+            {
+                IsPaused = false;
+                Time.timeScale = 1f;
+            }
         }
 
         private void OnEnable()
@@ -66,6 +90,11 @@ namespace LightSouls.UI
 
         private void Update()
         {
+            if (pauseButton == null)
+            {
+                return;
+            }
+
             // Nút tạm dừng trên màn hình chỉ hiện khi đang chơi.
             var showPauseButton = !IsPaused && !GameResultScreen.IsOpen && !BackButtonStack.HasOpenPanel;
             if (pauseButton.gameObject.activeSelf != showPauseButton)
@@ -109,9 +138,18 @@ namespace LightSouls.UI
             timeScaleBeforePause = Time.timeScale;
             Time.timeScale = 0f;
             cursorBeforePause = CursorState.CaptureAndRelease();
-            pauseButton.gameObject.SetActive(false);
-            panel.SetActive(true);
-            MenuUtility.Select(resumeButton);
+            if (pauseButton != null)
+            {
+                pauseButton.gameObject.SetActive(false);
+            }
+            if (panel != null)
+            {
+                panel.SetActive(true);
+            }
+            if (resumeButton != null)
+            {
+                MenuUtility.Select(resumeButton);
+            }
             PausedChanged?.Invoke(true);
         }
 
@@ -130,10 +168,19 @@ namespace LightSouls.UI
             IsPaused = false;
             Time.timeScale = timeScaleBeforePause;
             cursorBeforePause.Restore();
-            panel.SetActive(false);
+            if (panel != null)
+            {
+                panel.SetActive(false);
+            }
             PausedChanged?.Invoke(false);
         }
 
-        private void OpenSettings() => settingsScreen.Open(settingsButton);
+        private void OpenSettings()
+        {
+            if (settingsScreen != null)
+            {
+                settingsScreen.Open(settingsButton);
+            }
+        }
     }
 }

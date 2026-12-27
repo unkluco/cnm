@@ -34,16 +34,28 @@ namespace LightSouls.UI
 
         private void Awake()
         {
-            defeatPanel.SetActive(false);
-            victoryPanel.SetActive(false);
-            if (gameObject.scene.name == SceneNames.ARArena)
-                defeatRetryButton.onClick.AddListener(SceneLoader.StartARArena);
-            else
-                defeatRetryButton.onClick.AddListener(SceneLoader.StartNewRun);
+            if (defeatPanel != null) defeatPanel.SetActive(false);
+            if (victoryPanel != null) victoryPanel.SetActive(false);
+            if (defeatRetryButton != null)
+            {
+                if (gameObject.scene.name == SceneNames.ARArena)
+                    defeatRetryButton.onClick.AddListener(SceneLoader.StartARArena);
+                else
+                    defeatRetryButton.onClick.AddListener(SceneLoader.StartNewRun);
+            }
             // Qua màn: về sảnh, giữ xu và túi đồ để mua thêm rồi vào ngục tiếp.
-            victoryRetryButton.onClick.AddListener(SceneLoader.LoadLobby);
-            defeatMainMenuButton.onClick.AddListener(SceneLoader.LoadMainMenu);
-            victoryMainMenuButton.onClick.AddListener(SceneLoader.LoadMainMenu);
+            if (victoryRetryButton != null)
+            {
+                victoryRetryButton.onClick.AddListener(SceneLoader.LoadLobby);
+            }
+            if (defeatMainMenuButton != null)
+            {
+                defeatMainMenuButton.onClick.AddListener(SceneLoader.LoadMainMenu);
+            }
+            if (victoryMainMenuButton != null)
+            {
+                victoryMainMenuButton.onClick.AddListener(SceneLoader.LoadMainMenu);
+            }
         }
 
         private void OnDestroy()
@@ -91,8 +103,8 @@ namespace LightSouls.UI
             }
 
             IsOpen = false;
-            defeatPanel.SetActive(false);
-            victoryPanel.SetActive(false);
+            if (defeatPanel != null) defeatPanel.SetActive(false);
+            if (victoryPanel != null) victoryPanel.SetActive(false);
             Time.timeScale = timeScaleBeforeShow;
             cursorBeforeShow.Restore();
         }
@@ -104,9 +116,15 @@ namespace LightSouls.UI
             timeScaleBeforeShow = Time.timeScale;
             Time.timeScale = 0f;
             cursorBeforeShow = CursorState.CaptureAndRelease();
-            panel.SetActive(true);
+            if (panel != null)
+            {
+                panel.SetActive(true);
+            }
             ApplyChronicleText(panel);
-            MenuUtility.Select(firstSelected);
+            if (firstSelected != null)
+            {
+                MenuUtility.Select(firstSelected);
+            }
             ResultShown?.Invoke(this, isVictory);
         }
 

@@ -1,8 +1,13 @@
+using System;
 using System.Collections.Generic;
+using System.Threading.Tasks;
+using LightSouls.Account;
+using LightSouls.Account.Social;
 using LightSouls.Combat;
 using LightSouls.Combat.Enemies;
 using LightSouls.Combat.Items;
 using LightSouls.Combat.Juice;
+using LightSouls.Combat.Runes;
 using LightSouls.Combat.UI;
 using LightSouls.Combat.Effects;
 using LightSouls.Combat.Bosses;
@@ -10,6 +15,10 @@ using LightSouls.Combat.Director;
 using LightSouls.Common;
 using LightSouls.Common.Localization;
 using LightSouls.Game.Gameplay;
+using LightSouls.Game.Onboarding;
+using LightSouls.Game.Progression;
+using LightSouls.Game.Replay;
+using LightSouls.Game.UI;
 using LightSouls.Lobby;
 using LightSouls.MapGeneration;
 using LightSouls.UI;
@@ -117,6 +126,13 @@ namespace LightSouls.Game
         private DepthCurseId pendingAbyssCurse;
         private Vector3 emberPortalPosition;
         private Vector3 abyssPortalPosition;
+        private readonly List<Material> runtimePortalMaterials = new List<Material>(4);
+        private readonly List<EnemyBase> trackedRoomEnemies = new List<EnemyBase>(16);
+        private bool bossDefeatRecordedForCurrentRoom;
+        private float lastKnownPlayerHealth;
+        private RuneOnboardingController onboardingController;
+        private RuneOnboardingOverlay onboardingOverlay;
+        private SoulEchoGhostPlayer activeGhostPlayer;
 
         public bool IsExitPortalOpen => exitPortalOpen;
         public bool HasDualPortalsOpen => dualPortalsOpen;
@@ -124,6 +140,7 @@ namespace LightSouls.Game
         public RunPactRuntimeApplier PactApplier => pactApplier;
         public DynamicRoomObjectiveController ObjectiveController => objectiveController;
         public AscensionTowerController AscensionController => ascensionController;
+        public RuneOnboardingController OnboardingController => onboardingController;
         public float ReturnToShopChance
         {
             get => returnToShopChance;
@@ -277,7 +294,15 @@ namespace LightSouls.Game
             if (player != null)
             {
                 player.OnDied -= HandlePlayerDied;
+                player.OnHealthChanged -= HandlePlayerHealthChanged;
+                if (player.Combat != null)
+                {
+                    player.Combat.OnRuneCastDetailed -= HandlePlayerRuneCastDetailed;
+                }
             }
+
+            UntrackRoomEnemies();
+            ClearRuntimePortalMaterials();
 
             foreach (var room in subscribedRooms)
             {
@@ -309,9 +334,12 @@ namespace LightSouls.Game
                 emberOffset.y = 0f;
                 Vector3 abyssOffset = player.transform.position - abyssPortalPosition;
                 abyssOffset.y = 0f;
+                Vector3 centerOffset = player.transform.position - levelExitPoint.position;
+                centerOffset.y = 0f;
                 bool insideEmber = emberOffset.sqrMagnitude <= radiusSq;
                 bool insideAbyss = abyssOffset.sqrMagnitude <= radiusSq;
-                bool insideAny = insideEmber || insideAbyss;
+                bool insideCenter = centerOffset.sqrMagnitude <= radiusSq;
+                bool insideAny = insideEmber || insideAbyss || insideCenter;
 
                 if (mustLeaveExitArea)
                 {
@@ -326,6 +354,10 @@ namespace LightSouls.Game
                 else if (insideAbyss)
                 {
                     EnterAbyssDepthPortal();
+                }
+                else if (insideCenter)
+                {
+                    EnterMysteryPortal();
                 }
                 return;
             }
@@ -363,6 +395,11 @@ namespace LightSouls.Game
             nextTreasureRoomIndex = 0;
             roomDirectorBridges.Clear();
             RunState.RecordDungeonEntry();
+            LiveFeatureHub hub = LiveFeatureHub.EnsureInstance();
+            if (RunState.DungeonsEntered <= 1)
+            {
+                hub.BeginRunMetrics();
+            }
             SpawnPlayer(context.PlayerSpawnPoint);
 
             foreach (var room in context.SpawnedRooms)
@@ -409,6 +446,7 @@ namespace LightSouls.Game
             }
 
             BindDungeonShop(context.VendingMachine);
+            TrySpawnAsyncSocialFeatures(context, hub);
             ShowDungeonArrival();
         }
 
@@ -460,6 +498,7 @@ namespace LightSouls.Game
                 Destroy(abyssPortalVisual);
                 abyssPortalVisual = null;
             }
+            ClearRuntimePortalMaterials();
 
             exitPortalVisual = levelExitPoint.gameObject;
             if (levelExitPoint == exitRoom.transform)
@@ -472,13 +511,33 @@ namespace LightSouls.Game
                 exitPortalVisual.transform.localScale = new Vector3(3f, 0.08f, 3f);
                 var collider = exitPortalVisual.GetComponent<Collider>();
                 if (collider != null) { collider.enabled = false; Destroy(collider); }
-                exitPortalVisual.GetComponent<Renderer>().material.color = new Color(0.65f, 0.32f, 0.9f);
+                var placeholderRenderer = exitPortalVisual.GetComponent<Renderer>();
+                if (placeholderRenderer != null)
+                {
+                    Material mat = placeholderRenderer.material;
+                    mat.color = new Color(0.65f, 0.32f, 0.9f);
+                    runtimePortalMaterials.Add(mat);
+                }
             }
             exitPortalVisual.SetActive(false);
 
             Vector3 basePos = levelExitPoint.position;
             emberPortalPosition = basePos + new Vector3(-2.2f, 0f, 0f);
             abyssPortalPosition = basePos + new Vector3(2.2f, 0f, 0f);
+        }
+
+        private void ClearRuntimePortalMaterials()
+        {
+            for (int i = runtimePortalMaterials.Count - 1; i >= 0; i--)
+            {
+                Material mat = runtimePortalMaterials[i];
+                if (mat != null)
+                {
+                    if (Application.isPlaying) Destroy(mat);
+                    else DestroyImmediate(mat);
+                }
+            }
+            runtimePortalMaterials.Clear();
         }
 
         private GameObject CreateDualPortalVisual(string name, Vector3 position, Color color, string labelText)
@@ -496,7 +555,9 @@ namespace LightSouls.Game
             var renderer = portal.GetComponent<Renderer>();
             if (renderer != null)
             {
-                renderer.material.color = color;
+                Material mat = renderer.material;
+                mat.color = color;
+                runtimePortalMaterials.Add(mat);
             }
 
             VfxFactory.Aura(portal.transform, new Color(color.r, color.g, color.b, 0.85f), 20f, 0.78f,
@@ -523,13 +584,14 @@ namespace LightSouls.Game
             dualPortalsOpen = true;
 
             Vector3 basePos = levelExitPoint.position;
+            levelExitPoint.gameObject.SetActive(true);
             emberPortalPosition = basePos + new Vector3(-2.2f, 0f, 0f);
             abyssPortalPosition = basePos + new Vector3(2.2f, 0f, 0f);
             pendingAbyssCurse = CursedPactCatalog.RollDepthCurse(dungeonSeedForObjectives ^ (RunState.DungeonsEntered * 313));
 
-            if (exitPortalVisual != null && exitPortalVisual != levelExitPoint.gameObject)
+            if (exitPortalVisual != null)
             {
-                exitPortalVisual.SetActive(false);
+                exitPortalVisual.SetActive(true);
             }
 
             emberPortalVisual = CreateDualPortalVisual(
@@ -555,7 +617,9 @@ namespace LightSouls.Game
             emberOffset.y = 0f;
             Vector3 abyssOffset = player.transform.position - abyssPortalPosition;
             abyssOffset.y = 0f;
-            mustLeaveExitArea = emberOffset.sqrMagnitude <= radiusSq || abyssOffset.sqrMagnitude <= radiusSq;
+            Vector3 centerOffset = player.transform.position - basePos;
+            centerOffset.y = 0f;
+            mustLeaveExitArea = emberOffset.sqrMagnitude <= radiusSq || abyssOffset.sqrMagnitude <= radiusSq || centerOffset.sqrMagnitude <= radiusSq;
 
             CombatToast.Show(LocalizationService.Get(
                 "portal.dual.toast",
@@ -576,6 +640,20 @@ namespace LightSouls.Game
                 }
             }
 
+            LiveFeatureHub hub = LiveFeatureHub.EnsureInstance();
+            int score = RunState.Coins + RunState.CombatRoomsCleared * 100 +
+                        (AscensionRunState.IsActive ? AscensionRunState.TotalScore : 0);
+            RunChronicleData chronicle = hub.BuildRunChronicle(
+                dungeonSeedForObjectives,
+                RunState.SelectedDungeonId,
+                victory: true,
+                score: score);
+            if (resultScreen != null)
+            {
+                RunChronicleCardUI.AttachToResultScreen(resultScreen, chronicle);
+            }
+            hub.TriggerCompleteRunFireAndForget(0, victory: true);
+
             RunState.SetPortalArrivalMessage(LocalizationService.Get("portal.ember.label", "Cổng Tro Tàn đưa bạn về sảnh."));
             SceneLoader.LoadLobby();
         }
@@ -593,7 +671,7 @@ namespace LightSouls.Game
 
             DungeonEntry destination = BossPortalRouter.ChooseDestination(dungeonGenerator.Catalog,
                 RunState.SelectedDungeonId, dungeonGenerator.ActiveConfig, 0f,
-                Random.value, Random.value);
+                UnityEngine.Random.value, UnityEngine.Random.value);
 
             if (destination == null)
             {
@@ -620,7 +698,7 @@ namespace LightSouls.Game
 
             DungeonEntry destination = BossPortalRouter.ChooseDestination(dungeonGenerator.Catalog,
                 RunState.SelectedDungeonId, dungeonGenerator.ActiveConfig, returnToShopChance,
-                Random.value, Random.value);
+                UnityEngine.Random.value, UnityEngine.Random.value);
 
             if (destination == null)
             {
@@ -711,7 +789,13 @@ namespace LightSouls.Game
             var spawnRotation = Quaternion.Euler(0f, spawnPoint.eulerAngles.y, 0f);
             player = Instantiate(playerPrefab, spawnPoint.position, spawnRotation);
             player.GetComponent<HealthComponent>()?.RestoreFraction(RunState.ConsumeDungeonHealth());
+            lastKnownPlayerHealth = player.CurrentHealth;
             player.OnDied += HandlePlayerDied;
+            player.OnHealthChanged += HandlePlayerHealthChanged;
+            if (player.Combat != null)
+            {
+                player.Combat.OnRuneCastDetailed += HandlePlayerRuneCastDetailed;
+            }
             // Cuộn Dịch Chuyển đưa người chơi về đây.
             player.SetSafePoint(spawnPoint.position);
 
@@ -760,6 +844,206 @@ namespace LightSouls.Game
             EnsurePactApplier().Bind(player);
             EnsureObjectiveController();
             PlayerHabitProfiler.RunInstance.BindPlayer(player);
+
+            var onboardingStore = new PlayerPrefsOnboardingStore();
+            if (!onboardingStore.IsCompleted())
+            {
+                if (onboardingController == null)
+                {
+                    onboardingController = GetComponent<RuneOnboardingController>();
+                }
+                if (onboardingController == null)
+                {
+                    onboardingController = gameObject.AddComponent<RuneOnboardingController>();
+                }
+                onboardingController.Initialize(onboardingStore);
+                onboardingController.BindPlayer(player);
+
+                if (onboardingOverlay == null)
+                {
+                    onboardingOverlay = GetComponent<RuneOnboardingOverlay>();
+                }
+                if (onboardingOverlay == null)
+                {
+                    onboardingOverlay = gameObject.AddComponent<RuneOnboardingOverlay>();
+                }
+                onboardingOverlay.Bind(onboardingController);
+            }
+        }
+
+        private void HandlePlayerRuneCastDetailed(RuneSkill skill, PerfectInkResult perfect)
+        {
+            if (skill == null || isFinished)
+            {
+                return;
+            }
+
+            LiveFeatureHub.EnsureInstance().RecordRuneCast(skill.Glyph, perfect.IsPerfect);
+        }
+
+        private void HandlePlayerHealthChanged(float current, float max)
+        {
+            float delta = lastKnownPlayerHealth - current;
+            lastKnownPlayerHealth = current;
+            if (!isFinished && delta > 0.5f)
+            {
+                LiveFeatureHub.EnsureInstance().RecordDamageTaken(0, Mathf.RoundToInt(delta));
+            }
+        }
+
+        private void TrackRoomEnemies(IReadOnlyList<EnemyBase> enemies)
+        {
+            UntrackRoomEnemies();
+            if (enemies == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < enemies.Count; i++)
+            {
+                EnemyBase enemy = enemies[i];
+                if (enemy == null || enemy.IsDead)
+                {
+                    continue;
+                }
+
+                enemy.Died += HandleTrackedEnemyDied;
+                trackedRoomEnemies.Add(enemy);
+            }
+        }
+
+        private void UntrackRoomEnemies()
+        {
+            for (int i = 0; i < trackedRoomEnemies.Count; i++)
+            {
+                EnemyBase enemy = trackedRoomEnemies[i];
+                if (enemy != null)
+                {
+                    enemy.Died -= HandleTrackedEnemyDied;
+                }
+            }
+            trackedRoomEnemies.Clear();
+        }
+
+        private void HandleTrackedEnemyDied(IDamageable dead)
+        {
+            var comp = dead as Component;
+            if (comp == null)
+            {
+                return;
+            }
+
+            EnemyBase enemy = comp.GetComponent<EnemyBase>() ?? comp.GetComponentInParent<EnemyBase>();
+            if (enemy != null)
+            {
+                enemy.Died -= HandleTrackedEnemyDied;
+                trackedRoomEnemies.Remove(enemy);
+            }
+
+            LiveFeatureHub hub = LiveFeatureHub.EnsureInstance();
+            if (enemy is BossEnemy boss)
+            {
+                bossDefeatRecordedForCurrentRoom = true;
+                hub.RecordBossDefeated(0, BestiaryCatalog.IdFor(boss.Kind), (int)boss.Kind + 1);
+            }
+            else if (enemy is SpecialEnemy special)
+            {
+                hub.RecordEnemyDefeated(0, BestiaryCatalog.IdFor(special.Kind), (int)special.Kind + 1);
+            }
+            else
+            {
+                hub.RecordEnemyDefeated(0, string.Empty, 1);
+            }
+        }
+
+        private void TrySpawnAsyncSocialFeatures(DungeonRuntimeContext context, LiveFeatureHub hub)
+        {
+            if (context == null || hub == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (hub.GravestoneStore != null && context.SpawnedRooms != null)
+                {
+                    RoomModule firstCombatRoom = null;
+                    for (int i = 0; i < context.SpawnedRooms.Count; i++)
+                    {
+                        RoomModule room = context.SpawnedRooms[i];
+                        if (room != null &&
+                            room.RoomType != RoomType.Start &&
+                            room.RoomType != RoomType.Exit &&
+                            room.LifecycleController != null &&
+                            room.LifecycleController.RequiresCombatLock)
+                        {
+                            firstCombatRoom = room;
+                            break;
+                        }
+                    }
+
+                    if (firstCombatRoom != null)
+                    {
+                        FallenGravestoneRecord rec = hub.GravestoneStore.PickForDungeon(
+                            RunState.SelectedDungeonId,
+                            dungeonSeedForObjectives);
+                        if (rec != null)
+                        {
+                            FallenGravestoneController.TrySpawnInRoom(firstCombatRoom, rec);
+                        }
+                    }
+                }
+
+                if (hub.IsDailyRunActive &&
+                    hub.DailySession != null &&
+                    hub.DailySession.IsSoulEchoGhostEnabled &&
+                    hub.SocialClient != null)
+                {
+                    float floorY = context.PlayerSpawnPoint != null ? context.PlayerSpawnPoint.position.y : 0f;
+                    _ = TryAttachDailyGhostAsync(hub, floorY);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[GameBootstrap] Optional async social setup skipped: " + ex.GetType().Name);
+            }
+        }
+
+        private async Task TryAttachDailyGhostAsync(LiveFeatureHub hub, float floorY)
+        {
+            try
+            {
+                int seed = hub.ActiveDailySeed;
+                if (seed <= 0)
+                {
+                    return;
+                }
+
+                AsyncSocialGhostFetchResult fetched = await hub.SocialClient.GetDailyGhostsAsync(seed, 1);
+                if (this == null || isFinished || fetched == null || fetched.Ghosts == null || fetched.Ghosts.Count == 0)
+                {
+                    return;
+                }
+
+                DailyGhostEntryDto topGhost = fetched.Ghosts[0];
+                if (topGhost == null || string.IsNullOrEmpty(topGhost.payloadBase64))
+                {
+                    return;
+                }
+
+                byte[] payload = Convert.FromBase64String(topGhost.payloadBase64);
+                if (activeGhostPlayer == null)
+                {
+                    var ghostGo = new GameObject("SoulEchoGhost_Daily");
+                    activeGhostPlayer = ghostGo.AddComponent<SoulEchoGhostPlayer>();
+                }
+
+                hub.DailySession.AttachGhostPlayer(activeGhostPlayer, payload, floorY);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[GameBootstrap] Soul Echo ghost attach skipped: " + ex.GetType().Name);
+            }
         }
 
         private void HandleRoomEnteredCombat(RoomModule room)
@@ -773,6 +1057,8 @@ namespace LightSouls.Game
             roomInCombat = room;
             lastCombatRoom = room;
             currentBossKind=null;
+            bossDefeatRecordedForCurrentRoom = false;
+            LiveFeatureHub.EnsureInstance().RecordRoomEntered(0, room.GraphDepth);
             enemySpawner.ConfigureChallenge(RunState.SelectedDungeonId,room.GraphDepth,RunState.DungeonsEntered,RunState.CombatRoomsCleared);
             if (player != null)
             {
@@ -879,6 +1165,7 @@ namespace LightSouls.Game
                     if(cameraFollow!=null)cameraFollow.SetBossFocus(enemySpawner.ActiveBoss);
                 }
                 List<EnemyBase> bossRoomEnemies = CollectEnemiesInRoom(room);
+                TrackRoomEnemies(bossRoomEnemies);
                 EnsurePactApplier().RegisterRoomEnemies(bossRoomEnemies);
                 if (AscensionRunState.IsActive && !AscensionRunState.IsCurrentFloorDualBoss)
                 {
@@ -889,6 +1176,7 @@ namespace LightSouls.Game
             {
                 enemySpawner.SpawnWave(room.EnemySpawnPoints);
                 List<EnemyBase> spawned = CollectEnemiesInRoom(room);
+                TrackRoomEnemies(spawned);
                 EnsurePactApplier().RegisterRoomEnemies(spawned);
                 if (AscensionRunState.IsActive)
                 {
@@ -929,7 +1217,7 @@ namespace LightSouls.Game
 
         private void HandleWaveDefeated()
         {
-            if (roomInCombat == null)
+            if (isFinished || roomInCombat == null)
             {
                 return;
             }
@@ -937,6 +1225,7 @@ namespace LightSouls.Game
             var room = roomInCombat;
             roomInCombat = null;
             var defeatedBoss=currentBossKind;currentBossKind=null;
+            UntrackRoomEnemies();
             EnsureObjectiveController().CompleteRoomClear();
             EnsurePactApplier().ClearRoomEnemies();
             if (ascensionController != null)
@@ -1004,9 +1293,28 @@ namespace LightSouls.Game
 
             RunState.AddCoins(coinsPerClearedRoom);
             RunState.RecordCombatClear();
+            LiveFeatureHub hub = LiveFeatureHub.EnsureInstance();
             if (defeatedBoss.HasValue)
             {
                 RunState.RecordBossDefeat();
+                if (!bossDefeatRecordedForCurrentRoom)
+                {
+                    bossDefeatRecordedForCurrentRoom = true;
+                    hub.RecordBossDefeated(0, BestiaryCatalog.IdFor(defeatedBoss.Value), (int)defeatedBoss.Value + 1);
+                }
+            }
+
+            int hpAfterClear = player != null ? Mathf.RoundToInt(player.CurrentHealth) : 0;
+            int runScore = RunState.Coins + RunState.CombatRoomsCleared * 100 +
+                           (AscensionRunState.IsActive ? AscensionRunState.TotalScore : 0);
+            hub.RecordRoomCleared(0, room.GraphDepth, hpAfterClear, runScore, dungeonSeedForObjectives);
+
+            if (defeatedBoss.HasValue || RunPactState.ActiveDepthCurse != DepthCurseId.None)
+            {
+                int gemSeed = dungeonSeedForObjectives ^ (RunState.CombatRoomsCleared * 733) ^ (defeatedBoss.HasValue ? 0xB055 : 0xC05E);
+                SoulGemId droppedGem = SoulGemState.RollBossOrCursedDrop(gemSeed, defeatedBoss.HasValue);
+                SoulGemState.GrantGem(droppedGem, 1);
+                CombatToast.Show(LocalizationService.Format("soulgem.drop_toast", "Nhận Ngọc Hồn: {0}", droppedGem.ToString()));
             }
         }
 
@@ -1092,15 +1400,43 @@ namespace LightSouls.Game
                 minimap.Hide();
             }
 
+            LiveFeatureHub hub = LiveFeatureHub.EnsureInstance();
+            int defeatScore = RunState.Coins + RunState.CombatRoomsCleared * 100 +
+                              (AscensionRunState.IsActive ? AscensionRunState.TotalScore : 0);
+            RunChronicleData chronicle = hub.BuildRunChronicle(
+                dungeonSeedForObjectives,
+                RunState.SelectedDungeonId,
+                victory: false,
+                score: defeatScore);
+
+            if (hub.GravestoneStore != null && player != null)
+            {
+                Vector3 deathPos = player.transform.position;
+                hub.GravestoneStore.RecordDeath(new FallenGravestoneRecord
+                {
+                    dungeonId = string.IsNullOrEmpty(RunState.SelectedDungeonId) ? "dungeon.standard" : RunState.SelectedDungeonId,
+                    epitaphCode = "ink_spent",
+                    causeCode = currentBossKind.HasValue ? "guardian_fall" : "enemy_swarm",
+                    floorDepth = AscensionRunState.IsActive ? AscensionRunState.CurrentFloor : Math.Max(1, RunState.DungeonsEntered),
+                    roomIndex = lastCombatRoom != null ? lastCombatRoom.GraphDepth : 0,
+                    posX = deathPos.x,
+                    posZ = deathPos.z,
+                    dominantGlyph = "slash"
+                });
+            }
+
             if (resultScreen == null)
             {
                 RunState.EndRun(RunEndReason.Defeat);
                 RunState.RequestCloudSave();
+                hub.TriggerCompleteRunFireAndForget(0, victory: false);
                 return;
             }
 
+            RunChronicleCardUI.AttachToResultScreen(resultScreen, chronicle);
             RunState.EndRun(RunEndReason.Defeat);
             RunState.RequestCloudSave();
+            hub.TriggerCompleteRunFireAndForget(0, victory: false);
             resultScreen.ShowDefeat();
         }
 

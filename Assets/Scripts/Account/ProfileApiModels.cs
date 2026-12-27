@@ -172,6 +172,10 @@ namespace LightSouls.Account
         public int bestTicks;
         public string finalDigest;
         public string reason;
+        public bool experimental;
+        public string verificationMode;
+        public int computedScore;
+        public string serverUtcDay;
     }
 
     [Serializable]
@@ -190,6 +194,9 @@ namespace LightSouls.Account
     {
         public string utcDay;
         public List<DailyLeaderboardEntryDto> entries = new List<DailyLeaderboardEntryDto>();
+        public bool experimental;
+        public string verificationMode;
+        public string serverUtcDay;
     }
 
     [Serializable]
@@ -200,12 +207,23 @@ namespace LightSouls.Account
     }
 
     [Serializable]
+    public sealed class DeviceProgressionCounterDto
+    {
+        public string deviceId;
+        public int roomsCleared;
+        public int bossesDefeated;
+        public int dailyRunsCompleted;
+        public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+    }
+
+    [Serializable]
     public class UpdatePlayerProgressionRequestDto
     {
         public int roomsCleared;
         public int bossesDefeated;
         public int dailyRunsCompleted;
         public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+        public List<DeviceProgressionCounterDto> deviceCounters = new List<DeviceProgressionCounterDto>();
         public List<string> unlockedAchievementIds = new List<string>();
         public int progressionVersion;
     }
@@ -219,6 +237,7 @@ namespace LightSouls.Account
         public int bossesDefeated;
         public int dailyRunsCompleted;
         public List<RuneMasteryEntryDto> runeMastery = new List<RuneMasteryEntryDto>();
+        public List<DeviceProgressionCounterDto> deviceCounters = new List<DeviceProgressionCounterDto>();
         public List<string> unlockedAchievementIds = new List<string>();
         public bool hasProgression;
         public int progressionVersion;

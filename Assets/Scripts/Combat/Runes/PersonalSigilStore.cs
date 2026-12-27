@@ -10,6 +10,7 @@ namespace LightSouls.Combat.Runes
     public sealed class PersonalSigilRecord
     {
         public int schemaVersion = PersonalSigilStore.CurrentSchemaVersion;
+        public string ownerPlayerId = string.Empty;
         public string sigilId;
         public string sigilName;
         public string encoderHash;
@@ -94,8 +95,10 @@ namespace LightSouls.Combat.Runes
         public const string CooldownKey = "combat.rune.personal_sigil";
 
         private readonly string _storagePath;
+        private readonly bool _usesDefaultPath;
 
         public string StoragePath => _storagePath;
+        public string OwnerPlayerId { get; }
 
         public static event Action<PersonalSigilActivationEvent> PersonalSigilTriggered;
 
@@ -110,10 +113,14 @@ namespace LightSouls.Combat.Runes
             PersonalSigilTriggered = null;
         }
 
-        public PersonalSigilStore(string storagePath = null)
+        public PersonalSigilStore(string storagePath = null, string ownerPlayerId = null)
         {
-            _storagePath = string.IsNullOrWhiteSpace(storagePath)
-                ? Path.Combine(Application.persistentDataPath, DefaultFileName)
+            _usesDefaultPath = string.IsNullOrWhiteSpace(storagePath);
+            OwnerPlayerId = !string.IsNullOrWhiteSpace(ownerPlayerId)
+                ? ownerPlayerId.Trim()
+                : (_usesDefaultPath ? AccountStorageScope.ActivePlayerId : string.Empty);
+            _storagePath = _usesDefaultPath
+                ? AccountStorageScope.GetAccountFilePath(DefaultFileName, OwnerPlayerId)
                 : storagePath;
         }
 
@@ -121,6 +128,12 @@ namespace LightSouls.Combat.Runes
         {
             record = null;
             error = string.Empty;
+
+            if (_usesDefaultPath && AccountStorageScope.IsLocalAdmin)
+            {
+                error = "Personal sigil persistence is disabled in local admin sandbox.";
+                return false;
+            }
 
             if (!File.Exists(_storagePath))
             {
@@ -166,6 +179,16 @@ namespace LightSouls.Combat.Runes
             if (record == null || !record.IsValid)
             {
                 throw new ArgumentException("Cannot save an invalid PersonalSigilRecord.", nameof(record));
+            }
+
+            if (_usesDefaultPath && AccountStorageScope.IsLocalAdmin)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(record.ownerPlayerId) && !string.IsNullOrEmpty(OwnerPlayerId))
+            {
+                record.ownerPlayerId = OwnerPlayerId;
             }
 
             string dir = Path.GetDirectoryName(_storagePath);

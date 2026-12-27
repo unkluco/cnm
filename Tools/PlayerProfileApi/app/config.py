@@ -24,6 +24,12 @@ class Settings(BaseSettings):
 
     login_rate_limit_max_attempts: int = Field(default=5, alias="LOGIN_RATE_LIMIT_MAX_ATTEMPTS")
     login_rate_limit_window_seconds: int = Field(default=60, alias="LOGIN_RATE_LIMIT_WINDOW_SECONDS")
+    register_rate_limit_max_attempts: int = Field(default=10, ge=1, alias="REGISTER_RATE_LIMIT_MAX_ATTEMPTS")
+    register_rate_limit_window_seconds: int = Field(default=60, ge=1, alias="REGISTER_RATE_LIMIT_WINDOW_SECONDS")
+    telemetry_ip_rate_limit_max_requests: int = Field(default=60, ge=1, alias="TELEMETRY_IP_RATE_LIMIT_MAX_REQUESTS")
+    telemetry_session_rate_limit_max_requests: int = Field(default=30, ge=1, alias="TELEMETRY_SESSION_RATE_LIMIT_MAX_REQUESTS")
+    telemetry_rate_limit_window_seconds: int = Field(default=60, ge=1, alias="TELEMETRY_RATE_LIMIT_WINDOW_SECONDS")
+    daily_submit_grace_days: int = Field(default=1, ge=0, le=30, alias="DAILY_SUBMIT_GRACE_DAYS")
 
     sqlite_db_path: str = Field(default="/data/player_profiles.db", alias="SQLITE_DB_PATH")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")

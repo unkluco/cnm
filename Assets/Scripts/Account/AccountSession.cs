@@ -59,6 +59,7 @@ namespace LightSouls.Account
 
             IsLocalAdmin = false;
             AdminSandboxState.SetAdminActive(false);
+            AccountStorageScope.SetActiveAccount(PlayerId, false);
             ExpiresAtUtc = parsedExpiry;
             SaveRememberedUsername(Username);
             Changed?.Invoke();
@@ -73,6 +74,7 @@ namespace LightSouls.Account
             ExpiresAtUtc = DateTime.UtcNow.AddYears(10);
             IsLocalAdmin = true;
             AdminSandboxState.SetAdminActive(true);
+            AccountStorageScope.SetActiveAccount(LocalAdminPlayerId, true);
             Changed?.Invoke();
         }
 
@@ -89,6 +91,7 @@ namespace LightSouls.Account
             AccessToken = accessToken ?? string.Empty;
             IsLocalAdmin = false;
             AdminSandboxState.SetAdminActive(false);
+            AccountStorageScope.SetActiveAccount(PlayerId, false);
             ExpiresAtUtc = expiresAtUtc;
             Changed?.Invoke();
         }
@@ -103,6 +106,7 @@ namespace LightSouls.Account
             ExpiresAtUtc = DateTime.MinValue;
             IsLocalAdmin = false;
             AdminSandboxState.SetAdminActive(false);
+            AccountStorageScope.ClearActiveAccount();
 
             if (hadState)
             {
@@ -137,6 +141,7 @@ namespace LightSouls.Account
             ExpiresAtUtc = DateTime.MinValue;
             IsLocalAdmin = false;
             AdminSandboxState.SetAdminActive(false);
+            AccountStorageScope.ClearActiveAccount();
         }
     }
 }

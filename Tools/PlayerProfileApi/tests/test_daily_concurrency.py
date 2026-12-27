@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import os
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from app.rate_limit import LoginRateLimiter
 from app.replay import (
     CURRENT_FORMAT_VERSION,
     EVENT_BOSS_DEFEATED,
+    EVENT_ENEMY_DEFEATED,
     EVENT_ROOM_CLEARED,
     EVENT_ROOM_ENTERED,
     EVENT_RUN_ENDED,
@@ -36,16 +38,20 @@ from app.security import create_access_token, hash_password
 TARGET_DAY = "2026-12-20"
 
 
-def _build_replay(utc_day: str, score: int, end_tick: int, rng_cursor: int) -> dict:
+def _build_replay(utc_day: str, score: int, end_tick: int, rng_cursor: int, enemy_kills: int = 0) -> dict:
     seed = derive_daily_seed(utc_day)
     clear_tick = max(15, end_tick - 5)
     events = [
         {"tick": 0, "kind": EVENT_RUN_START, "arg0": 0, "arg1": 0},
         {"tick": 5, "kind": EVENT_ROOM_ENTERED, "arg0": 0, "arg1": 0},
+    ]
+    for k in range(enemy_kills):
+        events.append({"tick": 6 + (k % max(1, clear_tick - 9)), "kind": EVENT_ENEMY_DEFEATED, "arg0": k + 1, "arg1": 1})
+    events.extend([
         {"tick": clear_tick - 2, "kind": EVENT_BOSS_DEFEATED, "arg0": 1, "arg1": 0},
         {"tick": clear_tick, "kind": EVENT_ROOM_CLEARED, "arg0": 0, "arg1": score},
         {"tick": end_tick, "kind": EVENT_RUN_ENDED, "arg0": 1, "arg1": score},
-    ]
+    ])
     prev_hash = compute_genesis_hash(CURRENT_FORMAT_VERSION, utc_day, seed)
     rolling = compute_checkpoint_hash(prev_hash, clear_tick, 0, 90, score, rng_cursor)
     checkpoints = [
@@ -98,6 +104,7 @@ def test_daily_sqlite_wal_60_concurrent_ops() -> None:
             custom_settings=settings,
             custom_adafruit=aio,
             custom_rate_limiter=LoginRateLimiter(50, 60),
+            utc_now_provider=lambda: datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc),
         )
 
         # Register 10 distinct players and build deterministic best/lower/duplicate runs.
@@ -118,17 +125,20 @@ def test_daily_sqlite_wal_60_concurrent_ops() -> None:
                 ttl_seconds=3600,
                 secret=settings.jwt_secret,
             )
-            base_score = 1000 + i * 50
+            base_kills = i
+            best_kills = i + 4
+            # Server-recomputed score: 100 (room) + 25*kills + 500 (boss) + 300 (victory) + 90 (hp)
+            base_score = 990 + base_kills * 25
             base_tick = 120 - (i % 5) * 5
-            best_score = base_score + 100
+            best_score = 990 + best_kills * 25
             best_tick = base_tick - 10
             expected_bests[pid] = (best_score, best_tick)
             players.append(
                 {
                     "player_id": pid,
                     "headers": {"Authorization": f"Bearer {token}"},
-                    "initial": _build_replay(TARGET_DAY, base_score, base_tick, 100 + i),
-                    "better": _build_replay(TARGET_DAY, best_score, best_tick, 200 + i),
+                    "initial": _build_replay(TARGET_DAY, base_score, base_tick, 100 + i, enemy_kills=base_kills),
+                    "better": _build_replay(TARGET_DAY, best_score, best_tick, 200 + i, enemy_kills=best_kills),
                 }
             )
 

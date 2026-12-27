@@ -68,9 +68,11 @@ namespace LightSouls.MapGeneration.Hazards
         private float _age;
         private float _lifetime;
         private Vector3 _initialScale;
+        private Material _material;
 
-        public void Launch(Vector3 velocity, float lifetime = 1.0f)
+        public void Launch(Vector3 velocity, float lifetime = 1.0f, Material ownedMaterial = null)
         {
+            _material = ownedMaterial;
             _velocity = velocity;
             _spin = new Vector3(
                 UnityEngine.Random.Range(-280f, 280f),
@@ -104,6 +106,16 @@ namespace LightSouls.MapGeneration.Hazards
             float t = Mathf.Clamp01((_age - _lifetime * 0.5f) / (_lifetime * 0.5f));
             transform.localScale = Vector3.Lerp(_initialScale, Vector3.zero, t);
         }
+
+        private void OnDestroy()
+        {
+            if (_material != null)
+            {
+                if (Application.isPlaying) Destroy(_material);
+                else DestroyImmediate(_material);
+                _material = null;
+            }
+        }
     }
 
     /// <summary>
@@ -128,6 +140,7 @@ namespace LightSouls.MapGeneration.Hazards
         private bool _shattered;
         private bool _shatteredByCharge;
         private GameObject _spawnedCrystal;
+        private readonly List<Material> _ownedMaterials = new List<Material>(6);
 
         public float CurrentHealth => _currentHealth;
         public float MaxHealth => maxHealth;
@@ -175,28 +188,29 @@ namespace LightSouls.MapGeneration.Hazards
             var visualRoot = new GameObject("IntactVisual");
             visualRoot.transform.SetParent(root.transform, false);
 
+            var pillar = root.AddComponent<DestructibleArenaPillar>();
+
             var shaft = CreateVisualPart("Shaft", PrimitiveType.Cylinder, visualRoot.transform,
                 new Vector3(0f, col.height * 0.5f, 0f),
                 new Vector3(col.radius * 1.65f, col.height * 0.45f, col.radius * 1.65f),
-                new Color(0.42f, 0.40f, 0.37f, 1f));
+                new Color(0.42f, 0.40f, 0.37f, 1f), pillar._ownedMaterials);
             shaft.layer = EnvironmentLayer;
 
             CreateVisualPart("Plinth", PrimitiveType.Cube, visualRoot.transform,
                 new Vector3(0f, 0.24f, 0f),
                 new Vector3(col.radius * 2.15f, 0.48f, col.radius * 2.15f),
-                new Color(0.30f, 0.28f, 0.26f, 1f));
+                new Color(0.30f, 0.28f, 0.26f, 1f), pillar._ownedMaterials);
 
             CreateVisualPart("Cap", PrimitiveType.Cube, visualRoot.transform,
                 new Vector3(0f, col.height - 0.18f, 0f),
                 new Vector3(col.radius * 2.05f, 0.36f, col.radius * 2.05f),
-                new Color(0.54f, 0.50f, 0.44f, 1f));
+                new Color(0.54f, 0.50f, 0.44f, 1f), pillar._ownedMaterials);
 
             CreateVisualPart("RuneBand", PrimitiveType.Cylinder, visualRoot.transform,
                 new Vector3(0f, col.height * 0.58f, 0f),
                 new Vector3(col.radius * 1.72f, 0.10f, col.radius * 1.72f),
-                new Color(0.32f, 0.80f, 0.94f, 1f));
+                new Color(0.32f, 0.80f, 0.94f, 1f), pillar._ownedMaterials);
 
-            var pillar = root.AddComponent<DestructibleArenaPillar>();
             pillar.pillarRadius = col.radius;
             pillar.pillarHeight = col.height;
             pillar.pillarCollider = col;
@@ -267,6 +281,18 @@ namespace LightSouls.MapGeneration.Hazards
             _currentHealth = maxHealth;
             if (pillarCollider == null) pillarCollider = GetComponent<Collider>();
             if (navObstacle == null) navObstacle = GetComponent<NavMeshObstacle>();
+        }
+
+        private void OnDestroy()
+        {
+            for (int i = 0; i < _ownedMaterials.Count; i++)
+            {
+                Material mat = _ownedMaterials[i];
+                if (mat == null) continue;
+                if (Application.isPlaying) Destroy(mat);
+                else DestroyImmediate(mat);
+            }
+            _ownedMaterials.Clear();
         }
 
         public void TakeDamage(DamageInfo info)
@@ -351,14 +377,16 @@ namespace LightSouls.MapGeneration.Hazards
                 shard.transform.localScale = new Vector3(size, size * 0.8f, size * 1.1f);
 
                 var rend = shard.GetComponent<Renderer>();
+                Material shardMat = null;
                 if (rend != null)
                 {
-                    rend.material.color = new Color(0.45f, 0.42f, 0.38f, 1f);
+                    shardMat = rend.material;
+                    shardMat.color = new Color(0.45f, 0.42f, 0.38f, 1f);
                 }
 
                 var mover = shard.AddComponent<PillarDebrisShard>();
                 Vector3 vel = scatter * UnityEngine.Random.Range(3.0f, 5.5f) + flatDir * 3.0f + Vector3.up * UnityEngine.Random.Range(3.5f, 6.2f);
-                mover.Launch(vel, 1.0f);
+                mover.Launch(vel, 1.0f, shardMat);
             }
         }
 
@@ -386,8 +414,10 @@ namespace LightSouls.MapGeneration.Hazards
             if (rend != null)
             {
                 Color glow = new Color(0.35f, 0.92f, 1f, 1f);
-                rend.sharedMaterial = new Material(Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
-                rend.sharedMaterial.color = glow;
+                var crystalMat = new Material(Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
+                crystalMat.color = glow;
+                rend.sharedMaterial = crystalMat;
+                _ownedMaterials.Add(crystalMat);
             }
 
             var pickup = crystal.AddComponent<ArenaSoulCrystalPickup>();
@@ -407,7 +437,8 @@ namespace LightSouls.MapGeneration.Hazards
             Transform parent,
             Vector3 localPos,
             Vector3 localScale,
-            Color color)
+            Color color,
+            List<Material> ownedMaterials)
         {
             var part = GameObject.CreatePrimitive(primitive);
             part.name = name;
@@ -424,8 +455,10 @@ namespace LightSouls.MapGeneration.Hazards
             var rend = part.GetComponent<Renderer>();
             if (rend != null)
             {
-                rend.sharedMaterial = new Material(Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
-                rend.sharedMaterial.color = color;
+                var mat = new Material(Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
+                mat.color = color;
+                rend.sharedMaterial = mat;
+                ownedMaterials.Add(mat);
             }
             return part;
         }

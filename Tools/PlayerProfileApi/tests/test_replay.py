@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import json
 import os
 import sys
@@ -193,12 +194,96 @@ class TestReplayVerification(unittest.TestCase):
         bad_ver["formatVersion"] = 2
         self.assertFalse(verify_daily_replay(bad_ver).accepted)
 
-    def test_empty_events_and_checkpoints_valid(self) -> None:
+    def test_empty_events_and_invalid_lifecycle_rejected(self) -> None:
         empty_payload = build_valid_replay(events=[], checkpoints_raw=[])
         result = verify_daily_replay(empty_payload)
-        self.assertTrue(result.accepted, result.reason)
-        self.assertEqual(result.events_count, 0)
-        self.assertEqual(result.checkpoints_count, 0)
+        self.assertFalse(result.accepted)
+
+        # Missing RunStart
+        no_start = build_valid_replay(
+            events=[
+                {"tick": 0, "kind": EVENT_ROOM_ENTERED, "arg0": 0, "arg1": 0},
+                {"tick": 15, "kind": EVENT_ROOM_CLEARED, "arg0": 0, "arg1": 100},
+                {"tick": 20, "kind": EVENT_RUN_ENDED, "arg0": 1, "arg1": 100},
+            ],
+            checkpoints_raw=[(15, 0, 90, 100, 1)],
+        )
+        self.assertFalse(verify_daily_replay(no_start).accepted)
+
+        # Event after RunEnded
+        after_end = build_valid_replay(
+            events=[
+                {"tick": 0, "kind": EVENT_RUN_START, "arg0": 0, "arg1": 0},
+                {"tick": 5, "kind": EVENT_ROOM_ENTERED, "arg0": 0, "arg1": 0},
+                {"tick": 20, "kind": EVENT_ROOM_CLEARED, "arg0": 0, "arg1": 100},
+                {"tick": 25, "kind": EVENT_RUN_ENDED, "arg0": 1, "arg1": 100},
+                {"tick": 30, "kind": EVENT_RUNE_CAST, "arg0": 0, "arg1": 0},
+            ],
+            checkpoints_raw=[(20, 0, 90, 100, 1)],
+        )
+        self.assertFalse(verify_daily_replay(after_end).accepted)
+
+        # RoomCleared without RoomEntered (RunStart does NOT enter a room)
+        no_enter = build_valid_replay(
+            events=[
+                {"tick": 0, "kind": EVENT_RUN_START, "arg0": 0, "arg1": 0},
+                {"tick": 20, "kind": EVENT_ROOM_CLEARED, "arg0": 0, "arg1": 100},
+                {"tick": 25, "kind": EVENT_RUN_ENDED, "arg0": 1, "arg1": 100},
+            ],
+            checkpoints_raw=[(20, 0, 90, 100, 1)],
+        )
+        self.assertFalse(verify_daily_replay(no_enter).accepted)
+
+        # Checkpoint roomIndex mismatch with RoomCleared arg0
+        mismatch = build_valid_replay(checkpoints_raw=[(25, 1, 95, 250, 42)])
+        self.assertFalse(verify_daily_replay(mismatch).accepted)
+
+        # HP out of range
+        bad_hp = build_valid_replay(checkpoints_raw=[(25, 0, 10001, 250, 42)])
+        self.assertFalse(verify_daily_replay(bad_hp).accepted)
+
+        # Checkpoint count mismatch
+        missing_cp = build_valid_replay(checkpoints_raw=[])
+        self.assertFalse(verify_daily_replay(missing_cp).accepted)
+
+    def test_utc_day_window_and_server_recomputed_score(self) -> None:
+        payload = build_valid_replay(utc_day="2026-12-20")
+        # Same day and 1-day grace accepted
+        ok_same = verify_daily_replay(payload, server_utc_day="2026-12-20", grace_days=1)
+        self.assertTrue(ok_same.accepted, ok_same.reason)
+        # 1 room (100) + 1 enemy (25) + 0 boss + victory (300) + hp 95 (95) = 520
+        self.assertEqual(ok_same.computed_score, 520)
+        self.assertEqual(ok_same.verification_mode, "experimental_server_recomputed")
+
+        ok_grace = verify_daily_replay(payload, server_utc_day="2026-12-21", grace_days=1)
+        self.assertTrue(ok_grace.accepted, ok_grace.reason)
+
+        # Stale (> grace_days) rejected
+        stale = verify_daily_replay(payload, server_utc_day="2026-12-22", grace_days=1)
+        self.assertFalse(stale.accepted)
+
+        # Future date rejected
+        future = verify_daily_replay(payload, server_utc_day="2026-12-19", grace_days=1)
+        self.assertFalse(future.accepted)
+
+        # Spoofed client score > max(computed*2, computed+1000) rejected
+        spoofed = build_valid_replay(checkpoints_raw=[(25, 0, 95, 1521, 42)])
+        self.assertFalse(verify_daily_replay(spoofed).accepted)
+
+        # Non-monotonic checkpoint score rejected
+        two_rooms_events = [
+            {"tick": 0, "kind": EVENT_RUN_START, "arg0": 0, "arg1": 0},
+            {"tick": 5, "kind": EVENT_ROOM_ENTERED, "arg0": 0, "arg1": 0},
+            {"tick": 20, "kind": EVENT_ROOM_CLEARED, "arg0": 0, "arg1": 200},
+            {"tick": 25, "kind": EVENT_ROOM_ENTERED, "arg0": 1, "arg1": 0},
+            {"tick": 40, "kind": EVENT_ROOM_CLEARED, "arg0": 1, "arg1": 150},
+            {"tick": 45, "kind": EVENT_RUN_ENDED, "arg0": 1, "arg1": 150},
+        ]
+        non_mono_score = build_valid_replay(
+            events=two_rooms_events,
+            checkpoints_raw=[(20, 0, 90, 200, 1), (40, 1, 90, 150, 2)],
+        )
+        self.assertFalse(verify_daily_replay(non_mono_score).accepted)
 
 
 @unittest.skipUnless(_HAS_FASTAPI, "FastAPI test dependencies not installed")
@@ -223,6 +308,7 @@ class TestDailyVerifyEndpoint(unittest.TestCase):
             custom_settings=settings,
             custom_adafruit=aio_client,
             custom_rate_limiter=LoginRateLimiter(5, 60),
+            utc_now_provider=lambda: datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc),
         )
         player = app.state.container.db.create_player(
             player_id="ply_daily_test",
@@ -252,6 +338,10 @@ class TestDailyVerifyEndpoint(unittest.TestCase):
                 self.assertTrue(body["accepted"])
                 self.assertEqual(body["utcDay"], KNOWN_UTC_DAY)
                 self.assertEqual(body["seed"], KNOWN_SEED)
+                self.assertTrue(body["experimental"])
+                self.assertEqual(body["verificationMode"], "experimental_server_recomputed")
+                self.assertEqual(body["computedScore"], 520)
+                self.assertEqual(body["serverUtcDay"], KNOWN_UTC_DAY)
 
                 tampered = build_valid_replay()
                 tampered["checkpoints"][0]["score"] += 1

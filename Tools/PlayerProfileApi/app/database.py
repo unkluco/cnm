@@ -1,5 +1,5 @@
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -47,6 +47,7 @@ class PlayerProgressionRecord:
     unlocked_achievement_ids: list[str]
     updated_at: str
     progression_version: int = 0
+    device_counters: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -189,7 +190,7 @@ class PlayerDatabase:
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
 
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS players (
@@ -236,7 +237,7 @@ class PlayerDatabase:
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_daily_runs_leaderboard
-                ON daily_runs (utc_day, best_score DESC, best_ticks ASC, submitted_at ASC);
+                ON daily_runs (utc_day, best_score DESC, best_ticks ASC, submitted_at ASC, player_id ASC);
                 """
             )
             conn.execute(
@@ -262,12 +263,16 @@ class PlayerDatabase:
                     daily_runs_completed INTEGER NOT NULL DEFAULT 0,
                     rune_mastery_json TEXT NOT NULL DEFAULT '[]',
                     achievements_json TEXT NOT NULL DEFAULT '[]',
+                    device_counters_json TEXT NOT NULL DEFAULT '[]',
                     updated_at TEXT NOT NULL,
                     progression_version INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
                 );
                 """
             )
+            prog_cols = {row["name"] for row in conn.execute("PRAGMA table_info(player_progression);").fetchall()}
+            if "device_counters_json" not in prog_cols:
+                conn.execute("ALTER TABLE player_progression ADD COLUMN device_counters_json TEXT NOT NULL DEFAULT '[]';")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS telemetry_events (
@@ -364,109 +369,28 @@ class PlayerDatabase:
         normalized = username.strip().lower()
         created_at = datetime.now(timezone.utc).isoformat()
 
-        try:
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO players (
-                        player_id, username, username_normalized,
-                        display_name, password_hash, feed_key, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        player_id,
-                        username,
-                        normalized,
-                        display_name,
-                        password_hash,
-                        feed_key,
-                        created_at,
-                    ),
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO players (
+                    player_id, username, username_normalized,
+                    display_name, password_hash, feed_key, created_at
                 )
-                conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS telemetry_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id TEXT NOT NULL,
-                    client_version TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT '',
-                    metric_ms REAL NOT NULL DEFAULT 0.0,
-                    detail TEXT NOT NULL DEFAULT '',
-                    occurred_at TEXT NOT NULL,
-                    received_at TEXT NOT NULL
-                );
-                """
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    player_id,
+                    username,
+                    normalized,
+                    display_name,
+                    password_hash,
+                    feed_key,
+                    created_at,
+                ),
             )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_telemetry_received_at
-                ON telemetry_events (received_at, event_type);
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS daily_ghosts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    seed INTEGER NOT NULL,
-                    player_id TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    score INTEGER NOT NULL,
-                    duration_ms INTEGER NOT NULL,
-                    payload_b64 TEXT NOT NULL,
-                    payload_bytes INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    UNIQUE(seed, player_id),
-                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
-                );
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_daily_ghosts_rank
-                ON daily_ghosts (seed, score DESC, duration_ms ASC, created_at ASC);
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_daily_ghosts_expires
-                ON daily_ghosts (expires_at);
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS fallen_gravestones (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    dungeon_id TEXT NOT NULL,
-                    player_id TEXT NOT NULL,
-                    epitaph_code TEXT NOT NULL,
-                    cause_code TEXT NOT NULL,
-                    floor_depth INTEGER NOT NULL,
-                    room_index INTEGER NOT NULL,
-                    pos_x REAL NOT NULL,
-                    pos_z REAL NOT NULL,
-                    dominant_glyph TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    FOREIGN KEY (player_id) REFERENCES players(player_id) ON DELETE CASCADE
-                );
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_gravestones_dungeon_recent
-                ON fallen_gravestones (dungeon_id, created_at DESC, id DESC);
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_gravestones_expires
-                ON fallen_gravestones (expires_at);
-                """
-            )
-            conn.commit()
+
+        try:
+            self._run_write_tx(_write)
         except sqlite3.IntegrityError as exc:
             raise DuplicateUsernameError("Username already exists.") from exc
 
@@ -482,7 +406,7 @@ class PlayerDatabase:
     def get_player_by_username(self, username: str) -> Optional[PlayerRecord]:
         """Tìm tài khoản theo tên đăng nhập (không phân biệt hoa thường)."""
         normalized = username.strip().lower()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 """
                 SELECT player_id, username, display_name, password_hash, feed_key, created_at
@@ -495,7 +419,7 @@ class PlayerDatabase:
 
     def get_player_by_id(self, player_id: str) -> Optional[PlayerRecord]:
         """Tìm tài khoản theo player_id."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 """
                 SELECT player_id, username, display_name, password_hash, feed_key, created_at
@@ -508,7 +432,7 @@ class PlayerDatabase:
 
     def get_player_save(self, player_id: str) -> Optional[PlayerSaveRecord]:
         """Lấy bản lưu xu, vật phẩm và nguyên liệu mới nhất theo player_id."""
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             row = conn.execute(
                 """
                 SELECT player_id, coins, inventory_json, updated_at, save_version
@@ -555,10 +479,10 @@ class PlayerDatabase:
             ).fetchone()
             current_version = max(0, int(existing["save_version"])) if existing is not None else 0
 
-            if expected_version is not None and current_version > expected_version:
+            if expected_version is not None and expected_version != current_version:
                 raise SaveVersionConflictError(current_version)
 
-            next_version = max(current_version, expected_version or 0) + 1
+            next_version = current_version + 1
             conn.execute(
                 """
                 INSERT INTO player_saves (player_id, coins, inventory_json, updated_at, save_version)
@@ -630,7 +554,7 @@ class PlayerDatabase:
                     best_score = int(current["best_score"])
                     best_ticks = int(current["best_ticks"])
                     rank = self._compute_daily_rank(
-                        conn, utc_day, best_score, best_ticks, current["submitted_at"]
+                        conn, utc_day, best_score, best_ticks, current["submitted_at"], player_id
                     )
                     resolved_name = current["display_name"]
                 else:
@@ -698,7 +622,7 @@ class PlayerDatabase:
 
             best_score = int(row["best_score"])
             best_ticks = int(row["best_ticks"])
-            rank = self._compute_daily_rank(conn, utc_day, best_score, best_ticks, row["submitted_at"])
+            rank = self._compute_daily_rank(conn, utc_day, best_score, best_ticks, row["submitted_at"], player_id)
 
             return DailySubmitResult(
                 utc_day=utc_day,
@@ -726,7 +650,7 @@ class PlayerDatabase:
                 SELECT player_id, display_name, best_score, best_ticks, final_digest, submitted_at
                 FROM daily_runs
                 WHERE utc_day = ?
-                ORDER BY best_score DESC, best_ticks ASC, submitted_at ASC
+                ORDER BY best_score DESC, best_ticks ASC, submitted_at ASC, player_id ASC
                 LIMIT ?;
                 """,
                 (utc_day, safe_limit),
@@ -751,7 +675,8 @@ class PlayerDatabase:
             row = conn.execute(
                 """
                 SELECT player_id, rooms_cleared, bosses_defeated, daily_runs_completed,
-                       rune_mastery_json, achievements_json, updated_at, progression_version
+                       rune_mastery_json, achievements_json, device_counters_json,
+                       updated_at, progression_version
                 FROM player_progression
                 WHERE player_id = ?;
                 """,
@@ -775,6 +700,13 @@ class PlayerDatabase:
         except json.JSONDecodeError:
             achievements = []
 
+        try:
+            device_counters = json.loads(row["device_counters_json"])
+            if not isinstance(device_counters, list):
+                device_counters = []
+        except (json.JSONDecodeError, KeyError, IndexError):
+            device_counters = []
+
         return PlayerProgressionRecord(
             player_id=row["player_id"],
             rooms_cleared=max(0, int(row["rooms_cleared"])),
@@ -784,7 +716,36 @@ class PlayerDatabase:
             unlocked_achievement_ids=[str(x) for x in achievements if x],
             updated_at=row["updated_at"],
             progression_version=max(0, int(row["progression_version"])),
+            device_counters=device_counters,
         )
+
+    @staticmethod
+    def _empty_bucket() -> dict[str, Any]:
+        return {
+            "roomsCleared": 0,
+            "bossesDefeated": 0,
+            "dailyRunsCompleted": 0,
+            "runeMastery": {},
+        }
+
+    @classmethod
+    def _merge_bucket(cls, target: dict[str, Any], incoming: dict[str, Any]) -> None:
+        target["roomsCleared"] = max(target["roomsCleared"], max(0, int(incoming.get("roomsCleared", 0))))
+        target["bossesDefeated"] = max(target["bossesDefeated"], max(0, int(incoming.get("bossesDefeated", 0))))
+        target["dailyRunsCompleted"] = max(target["dailyRunsCompleted"], max(0, int(incoming.get("dailyRunsCompleted", 0))))
+        mastery_map: dict[str, int] = target["runeMastery"]
+        raw_mastery = incoming.get("runeMastery") or []
+        if isinstance(raw_mastery, list):
+            for entry in raw_mastery:
+                if isinstance(entry, dict) and entry.get("glyphId"):
+                    gid = str(entry["glyphId"]).strip().lower()
+                    if gid:
+                        mastery_map[gid] = max(mastery_map.get(gid, 0), max(0, int(entry.get("castCount", 0))))
+        elif isinstance(raw_mastery, dict):
+            for gid, count in raw_mastery.items():
+                cleaned = str(gid).strip().lower()
+                if cleaned:
+                    mastery_map[cleaned] = max(mastery_map.get(cleaned, 0), max(0, int(count)))
 
     def upsert_player_progression(
         self,
@@ -795,18 +756,21 @@ class PlayerDatabase:
         rune_mastery: list[dict[str, Any]],
         unlocked_achievement_ids: list[str],
         expected_version: Optional[int] = None,
+        device_counters: Optional[list[dict[str, Any]]] = None,
     ) -> PlayerProgressionRecord:
-        """Persist meta-progression with OCC version check and monotonic server-side max-merge."""
+        """Persist meta-progression with OCC version check and G-Counter multi-device merge."""
         safe_rooms = max(0, int(rooms_cleared))
         safe_bosses = max(0, int(bosses_defeated))
         safe_dailies = max(0, int(daily_runs_completed))
+        incoming_counters = device_counters or []
         updated_at = datetime.now(timezone.utc).isoformat()
 
         def _write(conn: sqlite3.Connection) -> PlayerProgressionRecord:
             existing = conn.execute(
                 """
                 SELECT rooms_cleared, bosses_defeated, daily_runs_completed,
-                       rune_mastery_json, achievements_json, progression_version
+                       rune_mastery_json, achievements_json, device_counters_json,
+                       progression_version
                 FROM player_progression
                 WHERE player_id = ?;
                 """,
@@ -814,28 +778,61 @@ class PlayerDatabase:
             ).fetchone()
 
             current_version = max(0, int(existing["progression_version"])) if existing is not None else 0
-            if expected_version is not None and current_version > expected_version:
+            if expected_version is not None and expected_version != current_version:
                 raise ProgressionVersionConflictError(current_version)
 
-            merged_rooms = safe_rooms
-            merged_bosses = safe_bosses
-            merged_dailies = safe_dailies
-            mastery_map: dict[str, int] = {}
+            buckets: dict[str, dict[str, Any]] = {}
             achievement_set: dict[str, None] = {}
 
             if existing is not None:
-                merged_rooms = max(merged_rooms, max(0, int(existing["rooms_cleared"])))
-                merged_bosses = max(merged_bosses, max(0, int(existing["bosses_defeated"])))
-                merged_dailies = max(merged_dailies, max(0, int(existing["daily_runs_completed"])))
+                try:
+                    prev_counters = json.loads(existing["device_counters_json"])
+                    if isinstance(prev_counters, list):
+                        for entry in prev_counters:
+                            if isinstance(entry, dict) and entry.get("deviceId"):
+                                did = str(entry["deviceId"]).strip()
+                                if did:
+                                    b = buckets.setdefault(did, self._empty_bucket())
+                                    self._merge_bucket(b, entry)
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    pass
+
+                # Preserve legacy aggregate values stored before deviceCounters existed
+                cur_rooms_sum = sum(b["roomsCleared"] for b in buckets.values())
+                cur_bosses_sum = sum(b["bossesDefeated"] for b in buckets.values())
+                cur_dailies_sum = sum(b["dailyRunsCompleted"] for b in buckets.values())
+                cur_mastery_sum: dict[str, int] = {}
+                for b in buckets.values():
+                    for gid, cnt in b["runeMastery"].items():
+                        cur_mastery_sum[gid] = cur_mastery_sum.get(gid, 0) + cnt
+
+                ex_rooms = max(0, int(existing["rooms_cleared"]))
+                ex_bosses = max(0, int(existing["bosses_defeated"]))
+                ex_dailies = max(0, int(existing["daily_runs_completed"]))
+                if ex_rooms > cur_rooms_sum or ex_bosses > cur_bosses_sum or ex_dailies > cur_dailies_sum:
+                    legacy = buckets.setdefault("_legacy", self._empty_bucket())
+                    if ex_rooms > cur_rooms_sum:
+                        legacy["roomsCleared"] += ex_rooms - cur_rooms_sum
+                    if ex_bosses > cur_bosses_sum:
+                        legacy["bossesDefeated"] += ex_bosses - cur_bosses_sum
+                    if ex_dailies > cur_dailies_sum:
+                        legacy["dailyRunsCompleted"] += ex_dailies - cur_dailies_sum
+
                 try:
                     prev_mastery = json.loads(existing["rune_mastery_json"])
                     if isinstance(prev_mastery, list):
                         for entry in prev_mastery:
                             if isinstance(entry, dict) and entry.get("glyphId"):
                                 gid = str(entry["glyphId"]).strip().lower()
-                                mastery_map[gid] = max(mastery_map.get(gid, 0), max(0, int(entry.get("castCount", 0))))
+                                ex_cnt = max(0, int(entry.get("castCount", 0)))
+                                if gid and ex_cnt > cur_mastery_sum.get(gid, 0):
+                                    legacy = buckets.setdefault("_legacy", self._empty_bucket())
+                                    legacy["runeMastery"][gid] = legacy["runeMastery"].get(gid, 0) + (
+                                        ex_cnt - cur_mastery_sum.get(gid, 0)
+                                    )
                 except json.JSONDecodeError:
                     pass
+
                 try:
                     prev_ach = json.loads(existing["achievements_json"])
                     if isinstance(prev_ach, list):
@@ -845,36 +842,90 @@ class PlayerDatabase:
                 except json.JSONDecodeError:
                     pass
 
-            for entry in rune_mastery:
-                gid = str(entry.get("glyphId", "")).strip().lower()
-                if gid:
-                    mastery_map[gid] = max(mastery_map.get(gid, 0), max(0, int(entry.get("castCount", 0))))
+            if incoming_counters:
+                for entry in incoming_counters:
+                    if isinstance(entry, dict) and entry.get("deviceId"):
+                        did = str(entry["deviceId"]).strip()
+                        if did:
+                            b = buckets.setdefault(did, self._empty_bucket())
+                            self._merge_bucket(b, entry)
+            else:
+                # Legacy request without deviceCounters: raise "_legacy" bucket by any positive delta
+                cur_rooms_sum = sum(b["roomsCleared"] for b in buckets.values())
+                cur_bosses_sum = sum(b["bossesDefeated"] for b in buckets.values())
+                cur_dailies_sum = sum(b["dailyRunsCompleted"] for b in buckets.values())
+                cur_mastery_sum = {}
+                for b in buckets.values():
+                    for gid, cnt in b["runeMastery"].items():
+                        cur_mastery_sum[gid] = cur_mastery_sum.get(gid, 0) + cnt
+
+                if safe_rooms > cur_rooms_sum or safe_bosses > cur_bosses_sum or safe_dailies > cur_dailies_sum:
+                    legacy = buckets.setdefault("_legacy", self._empty_bucket())
+                    if safe_rooms > cur_rooms_sum:
+                        legacy["roomsCleared"] += safe_rooms - cur_rooms_sum
+                    if safe_bosses > cur_bosses_sum:
+                        legacy["bossesDefeated"] += safe_bosses - cur_bosses_sum
+                    if safe_dailies > cur_dailies_sum:
+                        legacy["dailyRunsCompleted"] += safe_dailies - cur_dailies_sum
+
+                for entry in rune_mastery:
+                    gid = str(entry.get("glyphId", "")).strip().lower()
+                    in_cnt = max(0, int(entry.get("castCount", 0)))
+                    if gid and in_cnt > cur_mastery_sum.get(gid, 0):
+                        legacy = buckets.setdefault("_legacy", self._empty_bucket())
+                        diff = in_cnt - cur_mastery_sum.get(gid, 0)
+                        legacy["runeMastery"][gid] = legacy["runeMastery"].get(gid, 0) + diff
+                        cur_mastery_sum[gid] = in_cnt
 
             for aid in unlocked_achievement_ids:
                 cleaned = str(aid).strip()
                 if cleaned:
                     achievement_set[cleaned] = None
 
+            # Compute authoritative aggregate totals as the sum across all device buckets
+            merged_rooms = min(2_147_483_647, sum(b["roomsCleared"] for b in buckets.values()))
+            merged_bosses = min(2_147_483_647, sum(b["bossesDefeated"] for b in buckets.values()))
+            merged_dailies = min(2_147_483_647, sum(b["dailyRunsCompleted"] for b in buckets.values()))
+            total_mastery_map: dict[str, int] = {}
+            for b in buckets.values():
+                for gid, cnt in b["runeMastery"].items():
+                    total_mastery_map[gid] = min(2_147_483_647, total_mastery_map.get(gid, 0) + cnt)
+
             merged_mastery = [
                 {"glyphId": gid, "castCount": count}
-                for gid, count in sorted(mastery_map.items())
+                for gid, count in sorted(total_mastery_map.items())
+            ]
+            merged_device_counters = [
+                {
+                    "deviceId": did,
+                    "roomsCleared": b["roomsCleared"],
+                    "bossesDefeated": b["bossesDefeated"],
+                    "dailyRunsCompleted": b["dailyRunsCompleted"],
+                    "runeMastery": [
+                        {"glyphId": gid, "castCount": cnt}
+                        for gid, cnt in sorted(b["runeMastery"].items())
+                    ],
+                }
+                for did, b in sorted(buckets.items())
             ]
             merged_achievements = list(achievement_set.keys())
-            next_version = max(current_version, expected_version or 0) + 1
+            next_version = current_version + 1
 
             conn.execute(
                 """
                 INSERT INTO player_progression (
                     player_id, rooms_cleared, bosses_defeated, daily_runs_completed,
-                    rune_mastery_json, achievements_json, updated_at, progression_version
+                    rune_mastery_json, achievements_json, device_counters_json,
+                    updated_at, progression_version
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(player_id) DO UPDATE SET
                     rooms_cleared = excluded.rooms_cleared,
                     bosses_defeated = excluded.bosses_defeated,
                     daily_runs_completed = excluded.daily_runs_completed,
                     rune_mastery_json = excluded.rune_mastery_json,
                     achievements_json = excluded.achievements_json,
+                    device_counters_json = excluded.device_counters_json,
                     updated_at = excluded.updated_at,
                     progression_version = excluded.progression_version;
                 """,
@@ -885,6 +936,7 @@ class PlayerDatabase:
                     merged_dailies,
                     json.dumps(merged_mastery, separators=(",", ":"), ensure_ascii=False),
                     json.dumps(merged_achievements, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(merged_device_counters, separators=(",", ":"), ensure_ascii=False),
                     updated_at,
                     next_version,
                 ),
@@ -898,9 +950,13 @@ class PlayerDatabase:
                 unlocked_achievement_ids=merged_achievements,
                 updated_at=updated_at,
                 progression_version=next_version,
+                device_counters=merged_device_counters,
             )
 
         return self._run_write_tx(_write)
+
+    TELEMETRY_RETENTION_DAYS = 90
+    TELEMETRY_MAX_ROWS = 100_000
 
     def insert_telemetry_batch(
         self,
@@ -908,8 +964,10 @@ class PlayerDatabase:
         client_version: str,
         events: list[dict[str, Any]],
     ) -> tuple[int, str]:
-        """Batch-insert privacy-filtered telemetry events inside a WAL write transaction."""
-        received_at = datetime.now(timezone.utc).isoformat()
+        """Batch-insert privacy-filtered telemetry events and prune expired/excess rows."""
+        now = datetime.now(timezone.utc)
+        received_at = now.isoformat()
+        retention_cutoff = (now - timedelta(days=self.TELEMETRY_RETENTION_DAYS)).isoformat()
         rows = [
             (
                 session_id,
@@ -933,6 +991,16 @@ class PlayerDatabase:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 rows,
+            )
+            conn.execute("DELETE FROM telemetry_events WHERE received_at < ?;", (retention_cutoff,))
+            conn.execute(
+                """
+                DELETE FROM telemetry_events
+                WHERE id <= (
+                    SELECT id FROM telemetry_events ORDER BY id DESC LIMIT 1 OFFSET ?
+                );
+                """,
+                (self.TELEMETRY_MAX_ROWS,),
             )
             return len(rows)
 
@@ -1237,6 +1305,7 @@ class PlayerDatabase:
         best_score: int,
         best_ticks: int,
         submitted_at: str,
+        player_id: str,
     ) -> int:
         row = conn.execute(
             """
@@ -1247,9 +1316,22 @@ class PlayerDatabase:
                   best_score > ?
                   OR (best_score = ? AND best_ticks < ?)
                   OR (best_score = ? AND best_ticks = ? AND submitted_at < ?)
+                  OR (best_score = ? AND best_ticks = ? AND submitted_at = ? AND player_id < ?)
               );
             """,
-            (utc_day, best_score, best_score, best_ticks, best_score, best_ticks, submitted_at),
+            (
+                utc_day,
+                best_score,
+                best_score,
+                best_ticks,
+                best_score,
+                best_ticks,
+                submitted_at,
+                best_score,
+                best_ticks,
+                submitted_at,
+                player_id,
+            ),
         ).fetchone()
         return int(row["rank"])
 

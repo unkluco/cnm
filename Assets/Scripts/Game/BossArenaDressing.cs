@@ -23,6 +23,7 @@ namespace LightSouls.Game
         private MeshRenderer sigilRenderer;
         private readonly List<DestructibleArenaPillar> spawnedPillars = new List<DestructibleArenaPillar>(4);
         private readonly List<TacticalBarrelDisplacer> spawnedBarrels = new List<TacticalBarrelDisplacer>(4);
+        private readonly List<Material> runtimeBarrelMaterials = new List<Material>(4);
         private readonly List<BossEnemy> boundBosses = new List<BossEnemy>(2);
         private PlayerController boundPlayer;
 
@@ -305,8 +306,14 @@ namespace LightSouls.Game
             var rend = barrelGo.GetComponent<Renderer>();
             if (rend != null)
             {
-                rend.sharedMaterial = new Material(Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
-                rend.sharedMaterial.color = new Color(0.75f, 0.25f, 0.15f, 1f);
+                Shader shader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+                if (shader != null)
+                {
+                    var mat = new Material(shader);
+                    mat.color = new Color(0.75f, 0.25f, 0.15f, 1f);
+                    rend.sharedMaterial = mat;
+                    runtimeBarrelMaterials.Add(mat);
+                }
             }
 
             var hazard = barrelGo.AddComponent<ExplosiveBarrelHazard>();
@@ -357,13 +364,28 @@ namespace LightSouls.Game
                 }
             }
             spawnedBarrels.Clear();
+
+            for (int i = runtimeBarrelMaterials.Count - 1; i >= 0; i--)
+            {
+                Material mat = runtimeBarrelMaterials[i];
+                if (mat != null)
+                {
+                    DestroyUnityObject(mat);
+                }
+            }
+            runtimeBarrelMaterials.Clear();
         }
 
         private static void DestroyProp(GameObject go)
         {
-            if (go == null) return;
-            if (Application.isPlaying) Destroy(go);
-            else DestroyImmediate(go);
+            DestroyUnityObject(go);
+        }
+
+        private static void DestroyUnityObject(UnityEngine.Object obj)
+        {
+            if (obj == null) return;
+            if (Application.isPlaying) Destroy(obj);
+            else DestroyImmediate(obj);
         }
 
         private static float FlatSqrDist(Vector3 a, Vector3 b)
@@ -376,7 +398,11 @@ namespace LightSouls.Game
         private void OnDestroy()
         {
             ClearDestructibleProps();
-            if (sigilMesh != null) Destroy(sigilMesh);
+            if (sigilMesh != null)
+            {
+                DestroyUnityObject(sigilMesh);
+                sigilMesh = null;
+            }
         }
     }
 }

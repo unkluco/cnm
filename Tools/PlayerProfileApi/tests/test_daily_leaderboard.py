@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
 import os
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from app.rate_limit import LoginRateLimiter
 from app.replay import (
     CURRENT_FORMAT_VERSION,
     EVENT_BOSS_DEFEATED,
+    EVENT_ENEMY_DEFEATED,
     EVENT_ROOM_CLEARED,
     EVENT_ROOM_ENTERED,
     EVENT_RUN_ENDED,
@@ -43,16 +45,21 @@ def build_replay(
     end_tick: int = 40,
     rng_cursor: int = 42,
     hp: int = 90,
+    enemy_kills: int = 0,
 ) -> dict:
     seed = derive_daily_seed(utc_day)
     clear_tick = max(15, end_tick - 5)
     events = [
         {"tick": 0, "kind": EVENT_RUN_START, "arg0": 0, "arg1": 0},
         {"tick": 5, "kind": EVENT_ROOM_ENTERED, "arg0": 0, "arg1": 0},
+    ]
+    for i in range(enemy_kills):
+        events.append({"tick": 6 + (i % max(1, clear_tick - 9)), "kind": EVENT_ENEMY_DEFEATED, "arg0": i + 1, "arg1": 1})
+    events.extend([
         {"tick": clear_tick - 2, "kind": EVENT_BOSS_DEFEATED, "arg0": 1, "arg1": 0},
         {"tick": clear_tick, "kind": EVENT_ROOM_CLEARED, "arg0": 0, "arg1": score},
         {"tick": end_tick, "kind": EVENT_RUN_ENDED, "arg0": 1, "arg1": score},
-    ]
+    ])
     prev_hash = compute_genesis_hash(CURRENT_FORMAT_VERSION, utc_day, seed)
     rolling = compute_checkpoint_hash(prev_hash, clear_tick, 0, hp, score, rng_cursor)
     checkpoints = [
@@ -79,7 +86,7 @@ def build_replay(
     }
 
 
-def make_env(tmpdir: str):
+def make_env(tmpdir: str, server_day: str = DAY_B):
     settings = Settings(
         ADAFRUIT_IO_USERNAME="",
         ADAFRUIT_IO_KEY="",
@@ -94,10 +101,12 @@ def make_env(tmpdir: str):
         timeout_seconds=1.0,
         configured=False,
     )
+    fixed_dt = datetime.fromisoformat(f"{server_day}T12:00:00+00:00")
     app = create_app(
         custom_settings=settings,
         custom_adafruit=aio,
         custom_rate_limiter=LoginRateLimiter(10, 60),
+        utc_now_provider=lambda: fixed_dt,
     )
 
     def add_player(player_id: str, username: str, display_name: str) -> dict[str, str]:
@@ -134,7 +143,9 @@ def test_personal_best_idempotency_and_cross_player_conflict() -> None:
         p2_headers = add_player("ply_2", "runner2", "Runner Two")
 
         with TestClient(app) as client:
-            first_payload = build_replay(score=300, end_tick=50, rng_cursor=1)
+            # 1 room(100) + 4 enemies(100) + 1 boss(500) + victory(300) + hp 90 = 1090
+            # Client claims 300, server stores authoritative computedScore = 1090
+            first_payload = build_replay(score=300, end_tick=50, rng_cursor=1, enemy_kills=4)
             r1 = client.post("/v1/daily/submit", headers=p1_headers, json=first_payload)
             assert r1.status_code == 200
             b1 = r1.json()
@@ -142,29 +153,35 @@ def test_personal_best_idempotency_and_cross_player_conflict() -> None:
             assert b1["rank"] == 1
             assert b1["isPersonalBest"] is True
             assert b1["duplicate"] is False
-            assert b1["bestScore"] == 300
+            assert b1["computedScore"] == 1090
+            assert b1["score"] == 1090
+            assert b1["bestScore"] == 1090
             assert b1["bestTicks"] == 50
+            assert b1["experimental"] is True
+            assert b1["verificationMode"] == "experimental_server_recomputed"
+            assert b1["serverUtcDay"] == DAY_B
 
-            # Lower score must NOT overwrite personal best.
-            lower_payload = build_replay(score=200, end_tick=30, rng_cursor=2)
+            # Lower computed score (0 enemies -> 990) must NOT overwrite personal best (1090).
+            lower_payload = build_replay(score=1500, end_tick=30, rng_cursor=2, enemy_kills=0)
             r2 = client.post("/v1/daily/submit", headers=p1_headers, json=lower_payload)
             assert r2.status_code == 200
             b2 = r2.json()
             assert b2["accepted"] is True
             assert b2["isPersonalBest"] is False
             assert b2["duplicate"] is False
-            assert b2["bestScore"] == 300
+            assert b2["computedScore"] == 990
+            assert b2["bestScore"] == 1090
             assert b2["bestTicks"] == 50
 
-            # Equal score with fewer ticks MUST overwrite personal best.
-            faster_payload = build_replay(score=300, end_tick=35, rng_cursor=3)
+            # Equal computed score (1090) with fewer ticks (35) MUST overwrite personal best.
+            faster_payload = build_replay(score=300, end_tick=35, rng_cursor=3, enemy_kills=4)
             r3 = client.post("/v1/daily/submit", headers=p1_headers, json=faster_payload)
             assert r3.status_code == 200
             b3 = r3.json()
             assert b3["accepted"] is True
             assert b3["isPersonalBest"] is True
             assert b3["duplicate"] is False
-            assert b3["bestScore"] == 300
+            assert b3["bestScore"] == 1090
             assert b3["bestTicks"] == 35
 
             # Exact duplicate retry is idempotent.
@@ -174,7 +191,7 @@ def test_personal_best_idempotency_and_cross_player_conflict() -> None:
             assert b_dup["accepted"] is True
             assert b_dup["duplicate"] is True
             assert b_dup["isPersonalBest"] is False
-            assert b_dup["bestScore"] == 300
+            assert b_dup["bestScore"] == 1090
             assert b_dup["bestTicks"] == 35
             assert b_dup["rank"] == 1
 
@@ -211,23 +228,26 @@ def test_leaderboard_tie_breaking_day_isolation_and_query_validation() -> None:
         p4 = add_player("ply_d", "delta", "Delta")
 
         with TestClient(app) as client:
-            # p1: 400 / 60 (slower)
-            # p2: 400 / 45 (faster -> beats p1)
-            # p3: 500 / 90 (highest score -> rank 1)
-            # p4: 400 / 45 (same score & ticks as p2, submitted later -> behind p2)
-            assert client.post("/v1/daily/submit", headers=p1, json=build_replay(DAY_A, 400, 60, 10)).status_code == 200
-            assert client.post("/v1/daily/submit", headers=p2, json=build_replay(DAY_A, 400, 45, 11)).status_code == 200
-            assert client.post("/v1/daily/submit", headers=p3, json=build_replay(DAY_A, 500, 90, 12)).status_code == 200
-            assert client.post("/v1/daily/submit", headers=p4, json=build_replay(DAY_A, 400, 45, 13)).status_code == 200
+            # p1: 0 enemies -> 990 / 60 (slower)
+            # p2: 0 enemies -> 990 / 45 (faster -> beats p1)
+            # p3: 4 enemies -> 1090 / 90 (highest computed score -> rank 1)
+            # p4: 0 enemies -> 990 / 45 (same score & ticks as p2, submitted later -> behind p2)
+            assert client.post("/v1/daily/submit", headers=p1, json=build_replay(DAY_A, 400, 60, 10, enemy_kills=0)).status_code == 200
+            assert client.post("/v1/daily/submit", headers=p2, json=build_replay(DAY_A, 400, 45, 11, enemy_kills=0)).status_code == 200
+            assert client.post("/v1/daily/submit", headers=p3, json=build_replay(DAY_A, 500, 90, 12, enemy_kills=4)).status_code == 200
+            assert client.post("/v1/daily/submit", headers=p4, json=build_replay(DAY_A, 400, 45, 13, enemy_kills=0)).status_code == 200
 
             # Separate UTC day must stay isolated.
-            assert client.post("/v1/daily/submit", headers=p1, json=build_replay(DAY_B, 999, 20, 99)).status_code == 200
+            assert client.post("/v1/daily/submit", headers=p1, json=build_replay(DAY_B, 999, 20, 99, enemy_kills=2)).status_code == 200
 
             # Ensure tie order between p2 and p4 has deterministic earlier submitted_at for p2.
             lb_a = client.get(f"/v1/daily/leaderboard?utcDay={DAY_A}")
             assert lb_a.status_code == 200
             body_a = lb_a.json()
             assert body_a["utcDay"] == DAY_A
+            assert body_a["experimental"] is True
+            assert body_a["verificationMode"] == "experimental_server_recomputed"
+            assert body_a["serverUtcDay"] == DAY_B
             assert body_a["totalEntries"] == 4
             assert [e["playerId"] for e in body_a["entries"]] == ["ply_c", "ply_b", "ply_d", "ply_a"]
             assert [e["rank"] for e in body_a["entries"]] == [1, 2, 3, 4]

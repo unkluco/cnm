@@ -67,7 +67,7 @@ namespace LightSouls.Account
             string flushWarning = null;
             if (queue != null && !string.IsNullOrEmpty(accessToken) && queue.Count > 0)
             {
-                DailyQueueFlushReport flush = await queue.FlushPendingAsync(api, accessToken, DateTime.UtcNow);
+                DailyQueueFlushReport flush = await queue.FlushPendingAsync(api, accessToken, DateTime.UtcNow, AccountSession.PlayerId);
                 if (flush.PausedForAuth && flush.Remaining > 0)
                 {
                     flushWarning = "Cần đăng nhập lại";
@@ -99,9 +99,12 @@ namespace LightSouls.Account
 
             if (headerText != null)
             {
+                string prefix = response.Data.experimental
+                    ? "Bảng xếp hạng Daily — Thử nghiệm"
+                    : "Bảng xếp hạng Daily";
                 headerText.text = string.IsNullOrWhiteSpace(response.Data.utcDay)
-                    ? "Bảng xếp hạng Daily"
-                    : $"Bảng xếp hạng Daily ({response.Data.utcDay})";
+                    ? prefix
+                    : $"{prefix} ({response.Data.utcDay})";
             }
 
             if (rowsText != null)
@@ -136,9 +139,14 @@ namespace LightSouls.Account
                     sb.Append('\n');
                 }
 
-                string name = string.IsNullOrWhiteSpace(entry.displayName)
+                string rawName = string.IsNullOrWhiteSpace(entry.displayName)
                     ? (entry.playerId ?? "?")
-                    : entry.displayName.Trim();
+                    : entry.displayName;
+                string name = SanitizeRichText(rawName);
+                if (string.IsNullOrEmpty(name))
+                {
+                    name = "?";
+                }
 
                 string line = $"#{entry.rank} {name} — {entry.bestScore} ({entry.bestTicks})";
                 bool isCurrent = !string.IsNullOrEmpty(currentPlayerId) &&
@@ -192,6 +200,21 @@ namespace LightSouls.Account
             {
                 statusText.text = FormatSyncStatus(pendingCount, refreshing, lastError);
             }
+        }
+
+        private static string SanitizeRichText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+            {
+                return string.Empty;
+            }
+
+            return raw
+                .Replace("<", string.Empty)
+                .Replace(">", string.Empty)
+                .Replace("\r", string.Empty)
+                .Replace("\n", string.Empty)
+                .Trim();
         }
     }
 }

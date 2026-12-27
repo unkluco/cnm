@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using LightSouls.Common;
@@ -10,6 +11,22 @@ namespace LightSouls.Lobby
     /// <summary>Mobile landscape journal: browse illustrated regions, compare difficulty, then confirm travel.</summary>
     public class DungeonSelectUI : MonoBehaviour
     {
+        public static Func<bool> OnDailyRunRequested;
+        public static Action OnDailyLeaderboardRequested;
+        public static Action OnAscensionRunRequested;
+        public static Action OnBestiaryRequested;
+        public static Action OnPersonalSigilRequested;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticHooks()
+        {
+            OnDailyRunRequested = null;
+            OnDailyLeaderboardRequested = null;
+            OnAscensionRunRequested = null;
+            OnBestiaryRequested = null;
+            OnPersonalSigilRequested = null;
+        }
+
         [SerializeField] private DungeonCatalogSO catalog;
         [SerializeField] private GameObject panelRoot;
         // Legacy scene fields remain serialized for backwards compatibility with LobbyTest.
@@ -31,11 +48,17 @@ namespace LightSouls.Lobby
         private Text selectedTitle,selectedDetail;
         private Image selectedTrim;
         private Button confirmButton;
+        private Button dailyRunButton,dailyLeaderboardButton,ascensionButton,bestiaryButton,personalSigilButton;
         private DungeonEntry selected;
         private bool built,confirming;
         public bool IsOpen=>panelRoot!=null&&panelRoot.activeSelf;
         public string SelectedDungeonId=>selected?.dungeonId;
         public int CardCount=>cards.Count;
+        public Button DailyRunButton=>dailyRunButton;
+        public Button DailyLeaderboardButton=>dailyLeaderboardButton;
+        public Button AscensionButton=>ascensionButton;
+        public Button BestiaryButton=>bestiaryButton;
+        public Button PersonalSigilButton=>personalSigilButton;
 
         private void Awake(){if(panelRoot==null)panelRoot=gameObject;}
         private void OnDisable()=>BackButtonStack.Remove(this);
@@ -67,11 +90,23 @@ namespace LightSouls.Lobby
             var close=ButtonAt(journal,"CloseJournal","ĐÓNG  ×",new(.855f,.875f),new(.975f,.965f),DarkFantasyTheme.Ink,24);close.onClick.AddListener(Close);
             GraphicAt(journal,"HeaderRule",new(.025f,.769f),new(.975f,.774f),DarkFantasyTheme.Bronze);
 
-            viewport=Rect(journal,"RegionViewport",new(.025f,.205f),new(.975f,.755f));
+            viewport=Rect(journal,"RegionViewport",new(.025f,.278f),new(.975f,.755f));
             viewport.gameObject.AddComponent<RectMask2D>();
             var hitSurface=viewport.gameObject.AddComponent<Image>();hitSurface.color=new Color(0,0,0,.01f);hitSurface.raycastTarget=true;
             scroll=viewport.gameObject.AddComponent<ScrollRect>();scroll.viewport=viewport;scroll.vertical=false;scroll.horizontal=true;scroll.movementType=ScrollRect.MovementType.Clamped;
             cardContent=Rect(viewport,"RegionCards",Vector2.zero,Vector2.one);cardContent.pivot=new Vector2(0,.5f);scroll.content=cardContent;
+
+            var featureStrip=Rect(journal,"LiveFeatureStrip",new(.025f,.202f),new(.975f,.268f));
+            dailyRunButton=ButtonAt(featureStrip,"Btn_DailyRun","DAILY RUN",new(.000f,0f),new(.192f,1f),DarkFantasyTheme.Action,20);
+            dailyRunButton.onClick.AddListener(()=>TriggerDailyRun());
+            dailyLeaderboardButton=ButtonAt(featureStrip,"Btn_DailyLeaderboard","BXH DAILY",new(.202f,0f),new(.394f,1f),DarkFantasyTheme.Slot,20);
+            dailyLeaderboardButton.onClick.AddListener(TriggerDailyLeaderboard);
+            ascensionButton=ButtonAt(featureStrip,"Btn_Ascension","THÁP VÔ TẬN",new(.404f,0f),new(.596f,1f),DarkFantasyTheme.Danger,20);
+            ascensionButton.onClick.AddListener(TriggerAscensionRun);
+            bestiaryButton=ButtonAt(featureStrip,"Btn_Bestiary","BÁCH KHOA",new(.606f,0f),new(.798f,1f),DarkFantasyTheme.Slot,20);
+            bestiaryButton.onClick.AddListener(TriggerBestiary);
+            personalSigilButton=ButtonAt(featureStrip,"Btn_PersonalSigil","ẤN KÝ CÁ NHÂN",new(.808f,0f),new(1.000f,1f),DarkFantasyTheme.Slot,20);
+            personalSigilButton.onClick.AddListener(TriggerPersonalSigil);
 
             var footer=Rect(journal,"SelectedRegion",new(.025f,.025f),new(.975f,.19f));
             DarkFantasyTheme.FramePanel(footer.gameObject.AddComponent<Image>(),new Color(.89f,.89f,.89f,1f));
@@ -146,6 +181,25 @@ namespace LightSouls.Lobby
             if(!IsOpen||selected==null||confirming)return;
             confirming=true;string id=selected.dungeonId;Close();LobbyController.SelectDungeon(id);
         }
+
+        public bool TriggerDailyRun()
+        {
+            if(confirming||OnDailyRunRequested==null)return false;
+            confirming=true;Close();
+            if(OnDailyRunRequested.Invoke())return true;
+            confirming=false;return false;
+        }
+
+        public void TriggerAscensionRun()
+        {
+            if(confirming||OnAscensionRunRequested==null)return;
+            confirming=true;Close();
+            OnAscensionRunRequested.Invoke();
+        }
+
+        public void TriggerDailyLeaderboard()=>OnDailyLeaderboardRequested?.Invoke();
+        public void TriggerBestiary()=>OnBestiaryRequested?.Invoke();
+        public void TriggerPersonalSigil()=>OnPersonalSigilRequested?.Invoke();
 
         private static RectTransform Rect(Transform parent,string name,Vector2 min,Vector2 max)
         {

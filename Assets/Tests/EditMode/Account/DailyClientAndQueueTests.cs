@@ -80,6 +80,7 @@ namespace LightSouls.Account.Tests
         [SetUp]
         public void SetUp()
         {
+            AccountSession.SetSessionForTesting("p1", "hero", "Hero", "token", DateTime.UtcNow.AddHours(1));
             tempDir = Path.Combine(Path.GetTempPath(), "LightSoulsDailyTests_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
             queuePath = Path.Combine(tempDir, "daily_queue.json");
@@ -88,6 +89,7 @@ namespace LightSouls.Account.Tests
         [TearDown]
         public void TearDown()
         {
+            AccountSession.Clear();
             if (Directory.Exists(tempDir))
             {
                 Directory.Delete(tempDir, true);
@@ -284,6 +286,74 @@ namespace LightSouls.Account.Tests
             Assert.AreEqual("Chờ mạng (3 lượt)", DailyLeaderboardPanel.FormatSyncStatus(3, false, null));
             Assert.AreEqual("Đã cập nhật", DailyLeaderboardPanel.FormatSyncStatus(0, false, null));
             Assert.AreEqual("Mất kết nối", DailyLeaderboardPanel.FormatSyncStatus(1, false, "Mất kết nối"));
+        }
+
+        [Test]
+        public void Enqueue_RejectsEmptyOwnerAndLocalAdmin()
+        {
+            var now = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+            var queue = new DailySubmissionQueue(queuePath);
+
+            AccountSession.Clear();
+            Assert.IsFalse(queue.Enqueue("2026-12-20", "digest-guest", "{\"id\":1}", now));
+
+            AccountSession.SetLocalAdminSession();
+            Assert.IsFalse(queue.Enqueue("2026-12-20", "digest-admin", "{\"id\":2}", now));
+            Assert.AreEqual(0, queue.Count);
+        }
+
+        [Test]
+        public async Task FlushPendingAsync_SkipsWrongOwnerAndLegacyEmptyOwnerWithoutDeleting()
+        {
+            var t0 = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+            // Seed file with a legacy entry lacking ownerPlayerId plus a valid p1 entry.
+            string seededJson = "{\"version\":1,\"ownerPlayerId\":\"\",\"items\":[" +
+                                "{\"ownerPlayerId\":\"\",\"utcDay\":\"2026-12-20\",\"finalDigest\":\"digest-legacy\",\"rawReplayJson\":\"{\\\"id\\\":\\\"legacy\\\"}\",\"attempts\":0,\"enqueuedUtcTicks\":" + t0.Ticks + ",\"nextAttemptUtcTicks\":" + t0.Ticks + "}," +
+                                "{\"ownerPlayerId\":\"p1\",\"utcDay\":\"2026-12-20\",\"finalDigest\":\"digest-p1\",\"rawReplayJson\":\"{\\\"id\\\":\\\"p1\\\"}\",\"attempts\":0,\"enqueuedUtcTicks\":" + t0.Ticks + ",\"nextAttemptUtcTicks\":" + t0.Ticks + "}" +
+                                "]}";
+            File.WriteAllText(queuePath, seededJson);
+
+            var queue = new DailySubmissionQueue(queuePath);
+            Assert.AreEqual(2, queue.Count);
+
+            var api = new FakeDailyApi();
+
+            // p2 must skip both without submitting or deleting.
+            DailyQueueFlushReport p2Report = await queue.FlushPendingAsync(api, "tok-p2", t0, "p2");
+            Assert.AreEqual(0, api.SubmitCalls);
+            Assert.AreEqual(0, p2Report.Submitted);
+            Assert.AreEqual(2, p2Report.SkippedWrongOwner);
+            Assert.AreEqual(2, p2Report.Remaining);
+            Assert.AreEqual(2, queue.Count);
+
+            // p1 submits only p1's entry; legacy empty-owner entry remains untouched and skipped.
+            DailyQueueFlushReport p1Report = await queue.FlushPendingAsync(api, "tok-p1", t0, "p1");
+            Assert.AreEqual(1, api.SubmitCalls);
+            Assert.AreEqual(1, p1Report.Submitted);
+            Assert.AreEqual(1, p1Report.SkippedWrongOwner);
+            Assert.AreEqual(1, p1Report.Remaining);
+            Assert.AreEqual("digest-legacy", queue.Items[0].finalDigest);
+        }
+
+        [Test]
+        public void DailyLeaderboardPanel_SanitizesRichTextDisplayName()
+        {
+            var data = new DailyLeaderboardResponseDto
+            {
+                utcDay = "2026-12-20",
+                experimental = true,
+                entries = new List<DailyLeaderboardEntryDto>
+                {
+                    new DailyLeaderboardEntryDto { rank = 1, playerId = "p1", displayName = "<color=red>Evil</color>\r\nName", bestScore = 100, bestTicks = 50 }
+                }
+            };
+
+            string formatted = DailyLeaderboardPanel.FormatRows(data, "p2");
+            StringAssert.DoesNotContain("<", formatted);
+            StringAssert.DoesNotContain(">", formatted);
+            StringAssert.DoesNotContain("\n", formatted);
+            StringAssert.DoesNotContain("\r", formatted);
+            StringAssert.Contains("#1 color=redEvil/colorName — 100 (50)", formatted);
         }
     }
 }

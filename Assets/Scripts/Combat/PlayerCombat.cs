@@ -43,6 +43,7 @@ namespace LightSouls.Combat
         private GameObject _activeWeaponInstance;
         private PlayerMovement _movement;
         private PlayerInventory _inventory;
+        private PlayerController _playerController;
         private AimRangeIndicator _aimIndicator;
         private SoulLightController _soulLight;
         private bool _isInputActive = true;
@@ -54,7 +55,7 @@ namespace LightSouls.Combat
         public int RuneContextVersion=>_runeContextVersion;
         public bool ConsumableSelected=>_inventory!=null&&_inventory.SelectedItem is ConsumableDataSO;
         public bool RuneInputReady=>_isInputActive&&isActiveAndEnabled&&Time.timeScale>0&&
-            (_movement==null||!_movement.IsDashing)&&GetComponent<PlayerController>()?.IsDead!=true&&CurrentRuneSkills.Count>0;
+            (_movement==null||!_movement.IsDashing)&&(_playerController==null||!_playerController.IsDead)&&CurrentRuneSkills.Count>0;
         public IReadOnlyList<RuneSkill> CurrentRuneSkills
         {
             get
@@ -108,6 +109,7 @@ namespace LightSouls.Combat
         {
             _movement = GetComponent<PlayerMovement>();
             _inventory = GetComponent<PlayerInventory>();
+            _playerController = GetComponent<PlayerController>();
             _aimIndicator = GetComponent<AimRangeIndicator>() ?? gameObject.AddComponent<AimRangeIndicator>();
             _soulLight = SoulLightController.GetOrAdd(gameObject);
 

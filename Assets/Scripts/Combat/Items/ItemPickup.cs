@@ -26,6 +26,7 @@ namespace LightSouls.Combat.Items
         private SphereCollider _collider;
         private ParticleSystem _rarityBeam;
         private ItemDefinitionSO _beamItem;
+        private Camera _mainCamera;
 
         public ItemDefinitionSO Item => item;
         public int Count => count;
@@ -78,8 +79,11 @@ namespace LightSouls.Combat.Items
 
         private void LateUpdate()
         {
-            if(item!=null&&item.Category==ItemCategory.Material&&iconRenderer!=null&&Camera.main!=null)
-                iconRenderer.transform.rotation=Camera.main.transform.rotation;
+            if(item!=null&&item.Category==ItemCategory.Material&&iconRenderer!=null)
+            {
+                if(_mainCamera==null)_mainCamera=Camera.main;
+                if(_mainCamera!=null)iconRenderer.transform.rotation=_mainCamera.transform.rotation;
+            }
         }
 
         public void SetItem(ItemDefinitionSO newItem, int newCount)

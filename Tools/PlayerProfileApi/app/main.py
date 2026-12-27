@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import base64
 import json
 import re
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
@@ -21,12 +21,13 @@ from app.database import (
 )
 from app.logging_utils import configure_logging
 from app.rate_limit import LoginRateLimiter
-from app.replay import MAX_PAYLOAD_BYTES, _is_valid_utc_day, verify_daily_replay
+from app.replay import MAX_PAYLOAD_BYTES, VERIFICATION_MODE, _is_valid_utc_day, verify_daily_replay
 from app.schemas import (
     DailyGhostEntryResponse,
     DailyGhostListResponse,
     DailyLeaderboardEntryResponse,
     DailyLeaderboardResponse,
+    DeviceProgressionCounter,
     ErrorDetail,
     ErrorResponse,
     GravestoneEntryResponse,
@@ -59,6 +60,7 @@ from app.schemas import (
     VerifyDailyReplayResponse,
 )
 from app.security import (
+    DUMMY_PASSWORD_HASH,
     TokenVerificationError,
     create_access_token,
     decode_access_token,
@@ -76,12 +78,86 @@ _MAX_GHOST_WIRE_BYTES = 16384
 _MAX_GRAVESTONE_WIRE_BYTES = 2048
 _DUNGEON_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,48}$")
 _FORBIDDEN_TELEMETRY_KEYS = frozenset({
-    "points", "strokes", "rawstroke", "rawstrokes",
-    "email", "password", "passwd", "token", "accesstoken", "jwt", "secret",
+    "points", "strokes", "rawstroke", "rawstrokes", "rawpoints",
+    "email", "emailaddress", "password", "passwd", "pwd",
+    "token", "accesstoken", "refreshtoken", "idtoken", "jwt",
+    "secret", "apikey", "api_key", "authorization", "cookie",
+    "privatekey", "private_key", "phone", "phonenumber",
+    "ip", "ipaddress", "address", "username", "playername",
+    "creditcard", "cardnumber", "ssn",
 })
-_FORBIDDEN_SOCIAL_KEYS = _FORBIDDEN_TELEMETRY_KEYS | frozenset({
-    "ip", "ipaddress", "phone", "address", "username", "playername", "rawpoints",
-})
+_FORBIDDEN_SOCIAL_KEYS = _FORBIDDEN_TELEMETRY_KEYS
+
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_BEARER_VALUE_RE = re.compile(r"\bBearer\s+[A-Za-z0-9\-_\.=]{8,}", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+_API_KEY_RE = re.compile(
+    r"\b(?:aio_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{10,}|sk-[A-Za-z0-9_-]{16,})\b"
+)
+_SECRET_KV_VALUE_RE = re.compile(
+    r"\b(?:password|passwd|pwd|secret|token|accesstoken|api[_-]?key|authorization|cookie|private[_-]?key)\s*[:=]\s*\S+",
+    re.IGNORECASE,
+)
+_PEM_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_PHONE_CANDIDATE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{8,18}\d)(?!\w)")
+_CC_CANDIDATE_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+
+
+def _passes_luhn(digits: str) -> bool:
+    total = 0
+    reverse_digits = digits[::-1]
+    for idx, ch in enumerate(reverse_digits):
+        n = int(ch)
+        if idx % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _detect_sensitive_text(text: str) -> Optional[str]:
+    if not text:
+        return None
+    if _PEM_KEY_RE.search(text):
+        return "private_key"
+    if _EMAIL_RE.search(text):
+        return "email"
+    if _BEARER_VALUE_RE.search(text) or _JWT_RE.search(text):
+        return "jwt_or_bearer"
+    if _API_KEY_RE.search(text):
+        return "api_key"
+    if _SECRET_KV_VALUE_RE.search(text):
+        return "secret_kv"
+    if _IPV4_RE.search(text):
+        return "ipv4"
+    for match in _CC_CANDIDATE_RE.finditer(text):
+        digits = "".join(ch for ch in match.group(0) if ch.isdigit())
+        if 13 <= len(digits) <= 19 and _passes_luhn(digits):
+            return "credit_card"
+    for match in _PHONE_CANDIDATE_RE.finditer(text):
+        candidate = match.group(0)
+        digits = "".join(ch for ch in candidate if ch.isdigit())
+        if 10 <= len(digits) <= 15:
+            return "phone"
+    return None
+
+
+def _contains_sensitive_telemetry_value(obj) -> Optional[str]:
+    if isinstance(obj, str):
+        return _detect_sensitive_text(obj)
+    if isinstance(obj, dict):
+        for v in obj.values():
+            found = _contains_sensitive_telemetry_value(v)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _contains_sensitive_telemetry_value(item)
+            if found is not None:
+                return found
+    return None
 
 
 def _contains_forbidden_key(obj, forbidden_keys) -> Optional[str]:
@@ -147,14 +223,22 @@ class AppStateContainer:
         db: PlayerDatabase,
         adafruit: AdafruitIOClient,
         rate_limiter: LoginRateLimiter,
+        register_rate_limiter: LoginRateLimiter,
         social_rate_limiter: LoginRateLimiter,
+        telemetry_ip_rate_limiter: LoginRateLimiter,
+        telemetry_session_rate_limiter: LoginRateLimiter,
+        utc_now_provider: Callable[[], datetime],
         logger,
     ) -> None:
         self.settings = settings
         self.db = db
         self.adafruit = adafruit
         self.rate_limiter = rate_limiter
+        self.register_rate_limiter = register_rate_limiter
         self.social_rate_limiter = social_rate_limiter
+        self.telemetry_ip_rate_limiter = telemetry_ip_rate_limiter
+        self.telemetry_session_rate_limiter = telemetry_session_rate_limiter
+        self.utc_now_provider = utc_now_provider
         self.logger = logger
 
 
@@ -176,7 +260,11 @@ def create_app(
     custom_settings: Optional[Settings] = None,
     custom_adafruit: Optional[AdafruitIOClient] = None,
     custom_rate_limiter: Optional[LoginRateLimiter] = None,
+    custom_register_rate_limiter: Optional[LoginRateLimiter] = None,
     custom_social_rate_limiter: Optional[LoginRateLimiter] = None,
+    custom_telemetry_rate_limiter: Optional[LoginRateLimiter] = None,
+    custom_telemetry_session_rate_limiter: Optional[LoginRateLimiter] = None,
+    utc_now_provider: Optional[Callable[[], datetime]] = None,
 ) -> FastAPI:
     """Khởi tạo ứng dụng FastAPI (hỗ trợ inject cấu hình/transport khi test)."""
     settings = custom_settings or get_settings()
@@ -198,17 +286,38 @@ def create_app(
         max_attempts=settings.login_rate_limit_max_attempts,
         window_seconds=settings.login_rate_limit_window_seconds,
     )
+    register_rate_limiter = custom_register_rate_limiter or LoginRateLimiter(
+        max_attempts=settings.register_rate_limit_max_attempts,
+        window_seconds=settings.register_rate_limit_window_seconds,
+    )
     social_rate_limiter = custom_social_rate_limiter or LoginRateLimiter(
         max_attempts=30,
         window_seconds=60,
     )
+    telemetry_ip_rate_limiter = custom_telemetry_rate_limiter or LoginRateLimiter(
+        max_attempts=settings.telemetry_ip_rate_limit_max_requests,
+        window_seconds=settings.telemetry_rate_limit_window_seconds,
+    )
+    telemetry_session_rate_limiter = (
+        custom_telemetry_session_rate_limiter
+        or custom_telemetry_rate_limiter
+        or LoginRateLimiter(
+            max_attempts=settings.telemetry_session_rate_limit_max_requests,
+            window_seconds=settings.telemetry_rate_limit_window_seconds,
+        )
+    )
+    now_provider = utc_now_provider or (lambda: datetime.now(timezone.utc))
 
     state = AppStateContainer(
         settings=settings,
         db=db,
         adafruit=adafruit,
         rate_limiter=rate_limiter,
+        register_rate_limiter=register_rate_limiter,
         social_rate_limiter=social_rate_limiter,
+        telemetry_ip_rate_limiter=telemetry_ip_rate_limiter,
+        telemetry_session_rate_limiter=telemetry_session_rate_limiter,
+        utc_now_provider=now_provider,
         logger=logger,
     )
 
@@ -320,9 +429,22 @@ def create_app(
         tags=["Auth"],
     )
     async def register(
+        request: Request,
         request_body: RegisterRequest,
         container: AppStateContainer = Depends(get_container),
     ) -> RegisterResponse:
+        client_host = request.client.host if request.client else "unknown"
+        allowed, retry_after = container.register_rate_limiter.allow_and_record(f"reg_ip:{client_host}")
+        if not allowed:
+            container.logger.warning("Register rate limited client=%s", client_host)
+            _raise_api_error(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "TOO_MANY_REGISTER_ATTEMPTS",
+                "Too many registration attempts. Please try again later.",
+                retryable=True,
+                headers={"Retry-After": str(retry_after)},
+            )
+
         player_id = generate_player_id()
         feed_key = f"{container.settings.adafruit_io_feed_prefix.strip()}{player_id}"
         password_hash = hash_password(request_body.password)
@@ -386,7 +508,11 @@ def create_app(
                 )
 
         player = container.db.get_player_by_username(request_body.username)
-        is_valid = player is not None and verify_password(request_body.password, player.password_hash)
+        if player is None:
+            verify_password(request_body.password, DUMMY_PASSWORD_HASH)
+            is_valid = False
+        else:
+            is_valid = verify_password(request_body.password, player.password_hash)
         if not is_valid:
             container.rate_limiter.record_failure(ip_key)
             container.rate_limiter.record_failure(user_key)
@@ -397,7 +523,7 @@ def create_app(
                 "Invalid username or password.",
             )
 
-        container.rate_limiter.reset(ip_key)
+        # Keep ip_key failures to prevent spray attacks resetting IP quota via a valid account
         container.rate_limiter.reset(user_key)
 
         ttl = container.settings.access_token_ttl_seconds
@@ -552,7 +678,7 @@ def create_app(
             updatedAt=saved.updated_at,
         )
 
-    async def _parse_and_verify_daily_replay(request: Request):
+    async def _parse_and_verify_daily_replay(request: Request, container: AppStateContainer):
         raw_body = await request.body()
         if len(raw_body) > MAX_PAYLOAD_BYTES:
             _raise_api_error(
@@ -590,8 +716,14 @@ def create_app(
                 retryable=False,
             )
 
-        result = verify_daily_replay(validated.model_dump(), raw_byte_length=len(raw_body))
-        return validated, result
+        server_utc_day = container.utc_now_provider().astimezone(timezone.utc).strftime("%Y-%m-%d")
+        result = verify_daily_replay(
+            validated.model_dump(),
+            raw_byte_length=len(raw_body),
+            server_utc_day=server_utc_day,
+            grace_days=container.settings.daily_submit_grace_days,
+        )
+        return validated, result, server_utc_day
 
     @app.post("/v1/daily/verify", response_model=VerifyDailyReplayResponse, tags=["Daily"])
     async def verify_daily_run(
@@ -599,13 +731,14 @@ def create_app(
         player: PlayerRecord = Depends(get_current_player),
         container: AppStateContainer = Depends(get_container),
     ) -> VerifyDailyReplayResponse:
-        _, result = await _parse_and_verify_daily_replay(request)
+        _, result, server_utc_day = await _parse_and_verify_daily_replay(request, container)
         container.logger.info(
-            "Verified daily replay for playerId=%s utcDay=%s accepted=%s reason=%s",
+            "Verified daily replay for playerId=%s utcDay=%s accepted=%s reason=%s computedScore=%s",
             player.player_id,
             result.utc_day,
             result.accepted,
             result.reason,
+            result.computed_score,
         )
         return VerifyDailyReplayResponse(
             accepted=result.accepted,
@@ -615,6 +748,10 @@ def create_app(
             eventsCount=result.events_count,
             checkpointsCount=result.checkpoints_count,
             finalDigest=result.final_digest,
+            experimental=True,
+            verificationMode=result.verification_mode,
+            computedScore=result.computed_score,
+            serverUtcDay=server_utc_day,
         )
 
     @app.post("/v1/daily/submit", response_model=SubmitDailyReplayResponse, tags=["Daily"])
@@ -623,7 +760,7 @@ def create_app(
         player: PlayerRecord = Depends(get_current_player),
         container: AppStateContainer = Depends(get_container),
     ) -> SubmitDailyReplayResponse:
-        validated, result = await _parse_and_verify_daily_replay(request)
+        validated, result, server_utc_day = await _parse_and_verify_daily_replay(request, container)
         if not result.accepted:
             container.logger.info(
                 "Rejected daily submit for playerId=%s utcDay=%s reason=%s",
@@ -639,9 +776,14 @@ def create_app(
                 eventsCount=result.events_count,
                 checkpointsCount=result.checkpoints_count,
                 finalDigest=result.final_digest,
+                experimental=True,
+                verificationMode=result.verification_mode,
+                computedScore=0,
+                serverUtcDay=server_utc_day,
             )
 
-        score = validated.checkpoints[-1].score if validated.checkpoints else 0
+        # Store server-recomputed authoritative score (never trust client checkpoint score)
+        score = result.computed_score
         last_event_tick = validated.events[-1].tick if validated.events else 0
         last_checkpoint_tick = validated.checkpoints[-1].tick if validated.checkpoints else 0
         ticks = max(last_event_tick, last_checkpoint_tick)
@@ -690,6 +832,10 @@ def create_app(
             isPersonalBest=saved.is_personal_best,
             duplicate=saved.duplicate,
             submittedAt=saved.submitted_at,
+            experimental=True,
+            verificationMode=result.verification_mode,
+            computedScore=result.computed_score,
+            serverUtcDay=server_utc_day,
         )
 
     @app.get("/v1/daily/leaderboard", response_model=DailyLeaderboardResponse, tags=["Daily"])
@@ -698,7 +844,8 @@ def create_app(
         limit: int = Query(default=20, ge=1, le=100),
         container: AppStateContainer = Depends(get_container),
     ) -> DailyLeaderboardResponse:
-        target_day = utcDay if utcDay is not None else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        server_utc_day = container.utc_now_provider().astimezone(timezone.utc).strftime("%Y-%m-%d")
+        target_day = utcDay if utcDay is not None else server_utc_day
         if not _is_valid_utc_day(target_day):
             _raise_api_error(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -723,6 +870,9 @@ def create_app(
                 for entry in entries
             ],
             totalEntries=len(entries),
+            experimental=True,
+            verificationMode=VERIFICATION_MODE,
+            serverUtcDay=server_utc_day,
         )
 
     @app.get("/v1/me/progression", response_model=PlayerProgressionResponse, tags=["Progression"])
@@ -747,6 +897,7 @@ def create_app(
             dailyRunsCompleted=prog.daily_runs_completed,
             runeMastery=[RuneMasteryEntry(**item) for item in prog.rune_mastery],
             unlockedAchievementIds=prog.unlocked_achievement_ids,
+            deviceCounters=[DeviceProgressionCounter(**dc) for dc in prog.device_counters],
             hasProgression=True,
             progressionVersion=prog.progression_version,
             updatedAt=prog.updated_at,
@@ -759,6 +910,7 @@ def create_app(
         container: AppStateContainer = Depends(get_container),
     ) -> PlayerProgressionResponse:
         mastery_dicts = [entry.model_dump() for entry in request_body.runeMastery]
+        device_counter_dicts = [entry.model_dump() for entry in request_body.deviceCounters]
         try:
             saved = container.db.upsert_player_progression(
                 player_id=player.player_id,
@@ -768,6 +920,7 @@ def create_app(
                 rune_mastery=mastery_dicts,
                 unlocked_achievement_ids=request_body.unlockedAchievementIds,
                 expected_version=request_body.progressionVersion,
+                device_counters=device_counter_dicts,
             )
         except ProgressionVersionConflictError as exc:
             _raise_api_error(
@@ -793,6 +946,7 @@ def create_app(
             dailyRunsCompleted=saved.daily_runs_completed,
             runeMastery=[RuneMasteryEntry(**item) for item in saved.rune_mastery],
             unlockedAchievementIds=saved.unlocked_achievement_ids,
+            deviceCounters=[DeviceProgressionCounter(**dc) for dc in saved.device_counters],
             hasProgression=True,
             progressionVersion=saved.progression_version,
             updatedAt=saved.updated_at,
@@ -803,6 +957,17 @@ def create_app(
         request: Request,
         container: AppStateContainer = Depends(get_container),
     ) -> TelemetryBatchResponse:
+        client_host = request.client.host if request.client else "unknown"
+        allowed_ip, retry_ip = container.telemetry_ip_rate_limiter.allow_and_record(f"tel_ip:{client_host}")
+        if not allowed_ip:
+            _raise_api_error(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "TELEMETRY_RATE_LIMITED",
+                "Too many telemetry requests. Please try again later.",
+                retryable=True,
+                headers={"Retry-After": str(retry_ip)},
+            )
+
         raw_body = await request.body()
         if len(raw_body) > _MAX_TELEMETRY_BYTES:
             _raise_api_error(
@@ -831,6 +996,15 @@ def create_app(
                 retryable=False,
             )
 
+        sensitive_val = _contains_sensitive_telemetry_value(raw_payload)
+        if sensitive_val is not None:
+            _raise_api_error(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                code="TELEMETRY_PII_REJECTED",
+                message=f"Sensitive content rejected for privacy: {sensitive_val}.",
+                retryable=False,
+            )
+
         try:
             validated = TelemetryBatchRequest.model_validate(raw_payload)
         except ValidationError as exc:
@@ -839,6 +1013,18 @@ def create_app(
                 code="INVALID_TELEMETRY_SCHEMA",
                 message=f"Invalid telemetry payload: {exc.error_count()} validation error(s).",
                 retryable=False,
+            )
+
+        allowed_sess, retry_sess = container.telemetry_session_rate_limiter.allow_and_record(
+            f"tel_sess:{validated.sessionId}"
+        )
+        if not allowed_sess:
+            _raise_api_error(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "TELEMETRY_RATE_LIMITED",
+                "Too many telemetry requests for this session. Please try again later.",
+                retryable=True,
+                headers={"Retry-After": str(retry_sess)},
             )
 
         accepted, received_at = container.db.insert_telemetry_batch(
@@ -850,9 +1036,21 @@ def create_app(
 
     @app.get("/v1/telemetry/summary", response_model=TelemetrySummaryResponse, tags=["Telemetry"])
     async def telemetry_summary(
+        request: Request,
         days: int = Query(default=7, ge=1, le=90),
         container: AppStateContainer = Depends(get_container),
     ) -> TelemetrySummaryResponse:
+        client_host = request.client.host if request.client else "unknown"
+        allowed_ip, retry_ip = container.telemetry_ip_rate_limiter.allow_and_record(f"tel_sum_ip:{client_host}")
+        if not allowed_ip:
+            _raise_api_error(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "TELEMETRY_RATE_LIMITED",
+                "Too many telemetry summary requests. Please try again later.",
+                retryable=True,
+                headers={"Retry-After": str(retry_ip)},
+            )
+
         summary = container.db.get_telemetry_summary(days=days)
         return TelemetrySummaryResponse(**summary)
 

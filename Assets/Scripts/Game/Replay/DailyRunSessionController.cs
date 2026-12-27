@@ -27,7 +27,8 @@ namespace LightSouls.Game.Replay
     public sealed class DailyRunSessionController : IDisposable
     {
         private readonly IProfileApi _api;
-        private readonly DailySubmissionQueue _queue;
+        private DailySubmissionQueue _queue;
+        private readonly bool _ownsScopedQueue;
         private readonly DailyDungeonCoordinator _coordinator;
         private readonly SoulEchoRecorderBuffer _echoBuffer = new SoulEchoRecorderBuffer();
         private readonly Func<DateTime> _utcClock;
@@ -35,6 +36,7 @@ namespace LightSouls.Game.Replay
 
         private bool _disposed;
         private bool _isFlushing;
+        private string _activeRunOwnerPlayerId = string.Empty;
 
         public static DailyRunSessionController ActiveInstance { get; private set; }
 
@@ -42,6 +44,7 @@ namespace LightSouls.Game.Replay
         public DailySubmissionQueue Queue => _queue;
         public bool IsActive => _coordinator.IsActive;
         public DailyRunSession ActiveSession => _coordinator.ActiveSession;
+        public bool HasActiveSession => _coordinator.IsActive;
         public int PendingQueueCount => _queue != null ? _queue.Count : 0;
         public string LastFinalDigest { get; private set; } = string.Empty;
         public byte[] LastSoulEchoBytes { get; private set; }
@@ -87,13 +90,14 @@ namespace LightSouls.Game.Replay
             bool autoFlushOnLogin = true)
         {
             _api = api;
-            _queue = queue ?? new DailySubmissionQueue();
+            _ownsScopedQueue = queue == null;
+            _queue = queue ?? new DailySubmissionQueue(ownerPlayerId: AccountStorageScope.ActivePlayerId);
             _coordinator = coordinator ?? new DailyDungeonCoordinator();
             _utcClock = utcClock ?? (() => DateTime.UtcNow);
             _autoFlushOnLogin = autoFlushOnLogin;
 
             ActiveInstance = this;
-            if (_autoFlushOnLogin)
+            if (_autoFlushOnLogin || _ownsScopedQueue)
             {
                 AccountSession.Changed += HandleSessionChanged;
             }
@@ -107,7 +111,7 @@ namespace LightSouls.Game.Replay
             }
 
             _disposed = true;
-            if (_autoFlushOnLogin)
+            if (_autoFlushOnLogin || _ownsScopedQueue)
             {
                 AccountSession.Changed -= HandleSessionChanged;
             }
@@ -124,6 +128,7 @@ namespace LightSouls.Game.Replay
             bool started = _coordinator.StartDailyRun(now, gameVersion, saveVersion, generator);
             if (started)
             {
+                _activeRunOwnerPlayerId = AccountSession.PlayerId ?? string.Empty;
                 LastFinalDigest = string.Empty;
                 LastSoulEchoBytes = null;
                 LastSoulEchoBase64 = string.Empty;
@@ -138,6 +143,7 @@ namespace LightSouls.Game.Replay
             bool started = _coordinator.StartDailyRun(now, gameVersion, saveVersion, seedGeneratorCallback);
             if (started)
             {
+                _activeRunOwnerPlayerId = AccountSession.PlayerId ?? string.Empty;
                 LastFinalDigest = string.Empty;
                 LastSoulEchoBytes = null;
                 LastSoulEchoBase64 = string.Empty;
@@ -226,9 +232,17 @@ namespace LightSouls.Game.Replay
                 : string.Empty;
 
             DateTime now = GetUtcNow();
+            if (AccountSession.IsLocalAdmin)
+            {
+                result.ErrorCode = "LOCAL_ADMIN_SANDBOX";
+                result.ErrorMessage = "Local admin sandbox runs are never submitted or queued.";
+                result.PendingQueueCount = PendingQueueCount;
+                return result;
+            }
+
             if (_api == null || !AccountSession.IsCloudSyncEnabled)
             {
-                result.QueuedOffline = _queue.Enqueue(session.UtcDay, verifiedLog.finalDigest, submitJson, now);
+                result.QueuedOffline = TryEnqueueOwned(session.UtcDay, verifiedLog.finalDigest, submitJson, now);
                 result.ErrorCode = _api == null ? "API_MISSING" : "OFFLINE_OR_LOGGED_OUT";
                 result.ErrorMessage = result.QueuedOffline
                     ? "Queued daily replay for automatic sync."
@@ -270,7 +284,7 @@ namespace LightSouls.Game.Replay
 
             if (!permanentRejection)
             {
-                result.QueuedOffline = _queue.Enqueue(session.UtcDay, verifiedLog.finalDigest, submitJson, now);
+                result.QueuedOffline = TryEnqueueOwned(session.UtcDay, verifiedLog.finalDigest, submitJson, now);
             }
 
             result.PendingQueueCount = PendingQueueCount;
@@ -291,8 +305,10 @@ namespace LightSouls.Game.Replay
             _isFlushing = true;
             try
             {
+                RebindScopedQueueIfNeeded();
                 string token = AccountSession.IsCloudSyncEnabled ? AccountSession.AccessToken : string.Empty;
-                DailyQueueFlushReport report = await _queue.FlushPendingAsync(_api, token, GetUtcNow());
+                string currentPlayerId = AccountSession.IsCloudSyncEnabled ? AccountSession.PlayerId : string.Empty;
+                DailyQueueFlushReport report = await _queue.FlushPendingAsync(_api, token, GetUtcNow(), currentPlayerId);
                 LastFlushReport = report;
                 return report;
             }
@@ -302,9 +318,67 @@ namespace LightSouls.Game.Replay
             }
         }
 
+        private bool TryEnqueueOwned(string utcDay, string finalDigest, string submitJson, DateTime utcNow)
+        {
+            if (AccountSession.IsLocalAdmin)
+            {
+                return false;
+            }
+
+            string ownerId = ResolveRunOwnerPlayerId();
+            if (string.IsNullOrWhiteSpace(ownerId))
+            {
+                return false;
+            }
+
+            DailySubmissionQueue targetQueue = _ownsScopedQueue &&
+                !string.Equals(_queue.OwnerPlayerId, ownerId, StringComparison.Ordinal)
+                ? new DailySubmissionQueue(ownerPlayerId: ownerId)
+                : _queue;
+
+            return targetQueue.Enqueue(utcDay, finalDigest, submitJson, utcNow, ownerId);
+        }
+
+        private string ResolveRunOwnerPlayerId()
+        {
+            if (!string.IsNullOrWhiteSpace(_activeRunOwnerPlayerId) &&
+                !string.Equals(_activeRunOwnerPlayerId, AccountSession.LocalAdminPlayerId, StringComparison.Ordinal))
+            {
+                return _activeRunOwnerPlayerId;
+            }
+
+            if (!string.IsNullOrWhiteSpace(AccountSession.PlayerId) &&
+                !string.Equals(AccountSession.PlayerId, AccountSession.LocalAdminPlayerId, StringComparison.Ordinal))
+            {
+                return AccountSession.PlayerId;
+            }
+
+            return string.Empty;
+        }
+
+        private void RebindScopedQueueIfNeeded()
+        {
+            if (!_ownsScopedQueue || AccountSession.IsLocalAdmin)
+            {
+                return;
+            }
+
+            string activeId = AccountStorageScope.ActivePlayerId;
+            if (!string.Equals(_queue.OwnerPlayerId, activeId, StringComparison.Ordinal))
+            {
+                _queue = new DailySubmissionQueue(ownerPlayerId: activeId);
+            }
+        }
+
         private void HandleSessionChanged()
         {
-            if (_disposed || !AccountSession.IsCloudSyncEnabled || _api == null || _queue.Count == 0 || _isFlushing)
+            if (_disposed)
+            {
+                return;
+            }
+
+            RebindScopedQueueIfNeeded();
+            if (!_autoFlushOnLogin || !AccountSession.IsCloudSyncEnabled || _api == null || _queue.Count == 0 || _isFlushing)
             {
                 return;
             }

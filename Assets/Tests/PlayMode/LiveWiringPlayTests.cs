@@ -80,7 +80,9 @@ namespace LightSouls.Stability.Tests
             var hud = Object.FindAnyObjectByType<RuneCastingHud>();
             Assert.NotNull(hud);
             Assert.AreSame(hud, RuneCastingHud.ActiveInstance);
-            Assert.IsFalse(hud.UseOpenSetProfile, "Open-set profile must stay opt-in by default.");
+            Assert.IsTrue(hud.UseOpenSetProfile, "Open-set profile should be active by default.");
+            Assert.IsTrue(hud.OpenSetProfileActive, "Real LSOO open-set profile should load by default.");
+            Assert.IsTrue(hud.IsFloat16Quantized, "Live runtime classifier should use FP16 weight quantization.");
 
             bool submitted = hud.SubmitStroke(new[] { Vector2.one * 0.5f });
             Assert.IsFalse(submitted);
@@ -92,11 +94,12 @@ namespace LightSouls.Stability.Tests
             StringAssert.Contains(expected.Title, hud.CurrentStatusText);
             StringAssert.Contains(expected.Hint, hud.CurrentStatusText);
 
-            hud.SetOpenSetProfileEnabled(true);
-            Assert.IsTrue(hud.UseOpenSetProfile);
-            Assert.IsTrue(hud.OpenSetProfileActive, "Real LSOO open-set profile should load when opted in.");
             hud.SetOpenSetProfileEnabled(false);
             Assert.IsFalse(hud.UseOpenSetProfile);
+            Assert.IsFalse(hud.OpenSetProfileActive);
+            hud.SetOpenSetProfileEnabled(true);
+            Assert.IsTrue(hud.UseOpenSetProfile);
+            Assert.IsTrue(hud.OpenSetProfileActive, "Real LSOO open-set profile should re-enable cleanly.");
         }
 
         [UnityTest]

@@ -23,13 +23,25 @@ namespace LightSouls.Game.Progression
         public static async Task<ProgressionSyncResult> SyncAsync(
             RuneMasteryTracker tracker,
             IProfileApi api,
-            string accessToken)
+            string accessToken,
+            string expectedPlayerId = null)
         {
             var result = new ProgressionSyncResult();
             if (tracker == null || api == null || string.IsNullOrEmpty(accessToken))
             {
                 result.ErrorCode = "INVALID_SYNC_CONTEXT";
                 result.ErrorMessage = "Tracker, API client, or access token is missing.";
+                return result;
+            }
+
+            string playerId = !string.IsNullOrWhiteSpace(expectedPlayerId)
+                ? expectedPlayerId.Trim()
+                : AccountSession.PlayerId;
+            if (!string.IsNullOrWhiteSpace(tracker.State.ownerPlayerId) &&
+                !string.Equals(tracker.State.ownerPlayerId, playerId, StringComparison.Ordinal))
+            {
+                result.ErrorCode = "OWNER_MISMATCH";
+                result.ErrorMessage = "Local progression belongs to a different account.";
                 return result;
             }
 
@@ -43,7 +55,18 @@ namespace LightSouls.Game.Progression
 
             if (initialGet.Data != null)
             {
+                if (!string.IsNullOrWhiteSpace(initialGet.Data.playerId) &&
+                    !string.Equals(initialGet.Data.playerId, playerId, StringComparison.Ordinal))
+                {
+                    result.ErrorCode = "OWNER_MISMATCH";
+                    result.ErrorMessage = "Server progression belongs to a different account.";
+                    return result;
+                }
                 tracker.MergeFrom(FromDto(initialGet.Data));
+            }
+            if (!string.IsNullOrWhiteSpace(playerId))
+            {
+                tracker.State.ownerPlayerId = playerId;
             }
 
             ApiResult<PlayerProgressionDto> firstPut = await api.UpdateProgressionAsync(accessToken, ToRequestDto(tracker.State));
@@ -63,6 +86,14 @@ namespace LightSouls.Game.Progression
                 {
                     result.ErrorCode = retryGet != null ? retryGet.ErrorCode : "CONFLICT_REFRESH_FAILED";
                     result.ErrorMessage = retryGet != null ? retryGet.ErrorMessage : "Failed to refresh progression after conflict.";
+                    return result;
+                }
+
+                if (!string.IsNullOrWhiteSpace(retryGet.Data.playerId) &&
+                    !string.Equals(retryGet.Data.playerId, playerId, StringComparison.Ordinal))
+                {
+                    result.ErrorCode = "OWNER_MISMATCH";
+                    result.ErrorMessage = "Server progression belongs to a different account.";
                     return result;
                 }
 
@@ -95,6 +126,7 @@ namespace LightSouls.Game.Progression
             var state = new PlayerProgressionState
             {
                 schemaVersion = dto.schemaVersion > 0 ? dto.schemaVersion : PlayerProgressionState.CurrentSchemaVersion,
+                ownerPlayerId = dto.playerId ?? string.Empty,
                 progressionVersion = Math.Max(0, dto.progressionVersion),
                 roomsCleared = Math.Max(0, dto.roomsCleared),
                 bossesDefeated = Math.Max(0, dto.bossesDefeated),
@@ -114,6 +146,41 @@ namespace LightSouls.Game.Progression
                 }
             }
 
+            if (dto.deviceCounters != null)
+            {
+                for (int i = 0; i < dto.deviceCounters.Count; i++)
+                {
+                    DeviceProgressionCounterDto src = dto.deviceCounters[i];
+                    if (src == null)
+                    {
+                        continue;
+                    }
+                    var dst = new DeviceProgressionCounter
+                    {
+                        deviceId = string.IsNullOrWhiteSpace(src.deviceId) ? PlayerProgressionState.LegacyDeviceId : src.deviceId.Trim(),
+                        roomsCleared = Math.Max(0, src.roomsCleared),
+                        bossesDefeated = Math.Max(0, src.bossesDefeated),
+                        dailyRunsCompleted = Math.Max(0, src.dailyRunsCompleted)
+                    };
+                    if (src.runeMastery != null)
+                    {
+                        for (int j = 0; j < src.runeMastery.Count; j++)
+                        {
+                            RuneMasteryEntryDto entry = src.runeMastery[j];
+                            if (entry != null && !string.IsNullOrWhiteSpace(entry.glyphId))
+                            {
+                                dst.runeMastery.Add(new RuneMasteryRecord
+                                {
+                                    glyphId = entry.glyphId.Trim().ToLowerInvariant(),
+                                    castCount = Math.Max(0, entry.castCount)
+                                });
+                            }
+                        }
+                    }
+                    state.deviceCounters.Add(dst);
+                }
+            }
+
             if (dto.unlockedAchievementIds != null)
             {
                 for (int i = 0; i < dto.unlockedAchievementIds.Count; i++)
@@ -127,21 +194,25 @@ namespace LightSouls.Game.Progression
 
         public static UpdatePlayerProgressionRequestDto ToRequestDto(PlayerProgressionState state)
         {
+            PlayerProgressionState normalized = state.Clone();
+            normalized.LiftLegacyTotalsIntoDeviceCounters();
+
             var req = new UpdatePlayerProgressionRequestDto
             {
-                roomsCleared = Math.Max(0, state.roomsCleared),
-                bossesDefeated = Math.Max(0, state.bossesDefeated),
-                dailyRunsCompleted = Math.Max(0, state.dailyRunsCompleted),
-                progressionVersion = Math.Max(0, state.progressionVersion),
+                roomsCleared = Math.Max(0, normalized.roomsCleared),
+                bossesDefeated = Math.Max(0, normalized.bossesDefeated),
+                dailyRunsCompleted = Math.Max(0, normalized.dailyRunsCompleted),
+                progressionVersion = Math.Max(0, normalized.progressionVersion),
                 runeMastery = new List<RuneMasteryEntryDto>(),
+                deviceCounters = new List<DeviceProgressionCounterDto>(),
                 unlockedAchievementIds = new List<string>()
             };
 
-            if (state.runeMastery != null)
+            if (normalized.runeMastery != null)
             {
-                for (int i = 0; i < state.runeMastery.Count; i++)
+                for (int i = 0; i < normalized.runeMastery.Count; i++)
                 {
-                    RuneMasteryRecord rec = state.runeMastery[i];
+                    RuneMasteryRecord rec = normalized.runeMastery[i];
                     if (rec != null && !string.IsNullOrWhiteSpace(rec.glyphId))
                     {
                         req.runeMastery.Add(new RuneMasteryEntryDto
@@ -153,13 +224,49 @@ namespace LightSouls.Game.Progression
                 }
             }
 
-            if (state.unlockedAchievementIds != null)
+            if (normalized.deviceCounters != null)
             {
-                for (int i = 0; i < state.unlockedAchievementIds.Count; i++)
+                for (int i = 0; i < normalized.deviceCounters.Count; i++)
                 {
-                    if (!string.IsNullOrWhiteSpace(state.unlockedAchievementIds[i]))
+                    DeviceProgressionCounter c = normalized.deviceCounters[i];
+                    if (c == null)
                     {
-                        req.unlockedAchievementIds.Add(state.unlockedAchievementIds[i]);
+                        continue;
+                    }
+                    var dto = new DeviceProgressionCounterDto
+                    {
+                        deviceId = string.IsNullOrWhiteSpace(c.deviceId) ? PlayerProgressionState.LegacyDeviceId : c.deviceId.Trim(),
+                        roomsCleared = Math.Max(0, c.roomsCleared),
+                        bossesDefeated = Math.Max(0, c.bossesDefeated),
+                        dailyRunsCompleted = Math.Max(0, c.dailyRunsCompleted),
+                        runeMastery = new List<RuneMasteryEntryDto>()
+                    };
+                    if (c.runeMastery != null)
+                    {
+                        for (int j = 0; j < c.runeMastery.Count; j++)
+                        {
+                            RuneMasteryRecord rec = c.runeMastery[j];
+                            if (rec != null && !string.IsNullOrWhiteSpace(rec.glyphId))
+                            {
+                                dto.runeMastery.Add(new RuneMasteryEntryDto
+                                {
+                                    glyphId = rec.glyphId,
+                                    castCount = Math.Max(0, rec.castCount)
+                                });
+                            }
+                        }
+                    }
+                    req.deviceCounters.Add(dto);
+                }
+            }
+
+            if (normalized.unlockedAchievementIds != null)
+            {
+                for (int i = 0; i < normalized.unlockedAchievementIds.Count; i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(normalized.unlockedAchievementIds[i]))
+                    {
+                        req.unlockedAchievementIds.Add(normalized.unlockedAchievementIds[i]);
                     }
                 }
             }

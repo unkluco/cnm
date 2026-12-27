@@ -325,9 +325,12 @@ namespace LightSouls.Combat.Enemies
         {
             HealthComponent result = null;
             float bestRatio = 0.8f;
-            foreach (var enemy in FindObjectsByType<EnemyBase>(FindObjectsSortMode.None))
+            var enemies = ActiveEnemyList;
+            for (int i = enemies.Count - 1; i >= 0; i--)
             {
-                if (enemy == this || enemy.IsDead || enemy.IsCharmed || Vector3.Distance(transform.position, enemy.transform.position) > 8f) continue;
+                var enemy = enemies[i];
+                if (enemy == null) { PruneNullEnemyAt(i); continue; }
+                if (enemy == this || !enemy.gameObject.activeInHierarchy || enemy.IsDead || enemy.IsCharmed || Vector3.Distance(transform.position, enemy.transform.position) > 8f) continue;
                 var health = enemy.GetComponent<HealthComponent>();
                 if (health == null || health.MaxHealth <= 0f || !ClearLine(transform.position, enemy.transform.position)) continue;
                 float ratio = health.CurrentHealth / health.MaxHealth;
@@ -406,7 +409,7 @@ namespace LightSouls.Combat.Enemies
             base.OnDestroy();
         }
 
-        private void OnDisable()
+        protected override void OnDisable()
         {
             if (attack != null) StopCoroutine(attack);
             attack = null;
@@ -415,6 +418,7 @@ namespace LightSouls.Combat.Enemies
             ClearWarnings();
             if (kind == SpecialEnemyKind.ShieldGuard && !IsDead) SetGuard(true);
             if (gameObject.activeInHierarchy) VfxFactory.ReleaseTrail(gameObject);
+            base.OnDisable();
         }
     }
 }

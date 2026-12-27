@@ -1,4 +1,5 @@
 using LightSouls.Combat.Runes;
+using LightSouls.Common;
 using UnityEngine;
 
 namespace LightSouls.Game.Onboarding
@@ -51,15 +52,37 @@ namespace LightSouls.Game.Onboarding
     {
         public const string CompletedPrefKey = "onboarding.v1.completed";
 
+        private readonly string _explicitKey;
+        private readonly string _playerId;
+
+        public PlayerPrefsOnboardingStore(string key = null, string playerId = null)
+        {
+            _explicitKey = string.IsNullOrWhiteSpace(key) ? null : key;
+            _playerId = playerId;
+        }
+
         public bool IsCompleted()
         {
-            return PlayerPrefs.GetInt(CompletedPrefKey, 0) == 1;
+            if (_explicitKey == null && AccountStorageScope.IsLocalAdmin)
+            {
+                return false;
+            }
+            return PlayerPrefs.GetInt(ResolveKey(), 0) == 1;
         }
 
         public void SetCompleted(bool completed)
         {
-            PlayerPrefs.SetInt(CompletedPrefKey, completed ? 1 : 0);
+            if (_explicitKey == null && AccountStorageScope.IsLocalAdmin)
+            {
+                return;
+            }
+            PlayerPrefs.SetInt(ResolveKey(), completed ? 1 : 0);
             PlayerPrefs.Save();
+        }
+
+        private string ResolveKey()
+        {
+            return _explicitKey ?? AccountStorageScope.GetAccountPrefKey(CompletedPrefKey, _playerId);
         }
     }
 

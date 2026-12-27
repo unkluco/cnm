@@ -39,11 +39,20 @@ namespace LightSouls.MapGeneration
         [SerializeField] private bool showMainPathLine = true;
         [SerializeField] private bool drawSceneGizmos = true;
 
+        public static Func<int?> ExternalSeedOverride;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticOverrides()
+        {
+            ExternalSeedOverride = null;
+        }
+
         private readonly List<RoomModule> spawnedRooms = new List<RoomModule>();
         private readonly List<Transform> enemySpawnPoints = new List<Transform>();
         private readonly List<Transform> lootSpawnPoints = new List<Transform>();
         private int currentDungeonSeed;
 
+        public int CurrentDungeonSeed => currentDungeonSeed;
         public bool IsGenerated { get; private set; }
         public DungeonLayoutData CurrentLayout { get; private set; }
         public Transform PlayerSpawnPoint { get; private set; }
@@ -105,13 +114,18 @@ namespace LightSouls.MapGeneration
                 return;
             }
 
+            int? externalSeed = ExternalSeedOverride?.Invoke();
             DungeonGenerationConfigSO activeConfig = ResolveActiveConfig();
-            int attempts = activeConfig != null && activeConfig.UseRandomSeed ? 3 : 1;
+            int attempts = externalSeed.HasValue
+                ? 1
+                : (activeConfig != null && activeConfig.UseRandomSeed ? 3 : 1);
             for (int i = 0; i < attempts; i++)
             {
-                int seed = activeConfig != null && !activeConfig.UseRandomSeed
-                    ? activeConfig.FixedSeed
-                    : UnityEngine.Random.Range(int.MinValue + 1, int.MaxValue);
+                int seed = externalSeed.HasValue
+                    ? externalSeed.Value
+                    : (activeConfig != null && !activeConfig.UseRandomSeed
+                        ? activeConfig.FixedSeed
+                        : UnityEngine.Random.Range(int.MinValue + 1, int.MaxValue));
                 bool success = useAsyncInstantiation ? await GenerateAsync(seed) : GenerateWithSeed(seed);
                 if (success) return;
             }

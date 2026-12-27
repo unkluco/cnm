@@ -82,12 +82,14 @@ namespace LightSouls.Combat.Juice
         {
             UnhookEvents();
             EndBulletTime();
+            RestoreFixedDeltaTime();
         }
 
         private void OnDestroy()
         {
             UnhookEvents();
             EndBulletTime();
+            RestoreFixedDeltaTime();
         }
 
         private void Update()
@@ -220,6 +222,7 @@ namespace LightSouls.Combat.Juice
             bool wasActive = IsBulletTimeActive;
             IsBulletTimeActive = false;
             BulletTimeElapsed = 0f;
+            RestoreFixedDeltaTime();
 
             if (Time.timeScale <= 0f)
             {
@@ -256,10 +259,15 @@ namespace LightSouls.Combat.Juice
             }
         }
 
+        private void RestoreFixedDeltaTime()
+        {
+            Time.fixedDeltaTime = _baseFixedDeltaTime > 0f ? _baseFixedDeltaTime : 0.02f;
+        }
+
         private void RestoreNormalTime()
         {
             Time.timeScale = 1f;
-            Time.fixedDeltaTime = _baseFixedDeltaTime > 0f ? _baseFixedDeltaTime : 0.02f;
+            RestoreFixedDeltaTime();
         }
 
         private void EnsureInitialized()

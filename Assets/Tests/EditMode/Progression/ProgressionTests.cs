@@ -140,7 +140,7 @@ namespace LightSouls.Progression.Tests
         [Test]
         public async Task CloudSync_ResolvesHttp409WithMonotonicMaxMergeAndRetry()
         {
-            var tracker = new RuneMasteryTracker(_storePath);
+            var tracker = new RuneMasteryTracker(_storePath, deviceId: "devA", ownerPlayerId: "p1");
             tracker.RecordRuneCast(RuneGlyph.Slash);
             tracker.RecordRuneCast(RuneGlyph.Slash);
             tracker.RecordRoomCleared();
@@ -157,6 +157,7 @@ namespace LightSouls.Progression.Tests
                     {
                         return ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto
                         {
+                            playerId = "p1",
                             progressionVersion = 1,
                             roomsCleared = 1,
                             bossesDefeated = 1,
@@ -169,6 +170,7 @@ namespace LightSouls.Progression.Tests
                     }
                     return ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto
                     {
+                        playerId = "p1",
                         progressionVersion = 2,
                         roomsCleared = 5,
                         bossesDefeated = 1,
@@ -188,37 +190,174 @@ namespace LightSouls.Progression.Tests
                         return ApiResult<PlayerProgressionDto>.Fail(409, "PROGRESSION_VERSION_CONFLICT", "Conflict", false);
                     }
                     Assert.AreEqual(2, req.progressionVersion);
-                    Assert.AreEqual(5, req.roomsCleared);
+                    // Legacy remote totals without deviceCounters lift into "_legacy"; G-Counter sums "_legacy" + "devA".
+                    Assert.AreEqual(7, req.roomsCleared);
                     Assert.AreEqual(1, req.bossesDefeated);
                     Assert.AreEqual(1, req.dailyRunsCompleted);
                     return ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto
                     {
+                        playerId = "p1",
                         progressionVersion = 3,
                         roomsCleared = req.roomsCleared,
                         bossesDefeated = req.bossesDefeated,
                         dailyRunsCompleted = req.dailyRunsCompleted,
                         runeMastery = req.runeMastery,
+                        deviceCounters = req.deviceCounters,
                         unlockedAchievementIds = req.unlockedAchievementIds
                     });
                 }
             };
 
-            ProgressionSyncResult result = await ProgressionCloudSync.SyncAsync(tracker, api, "tok");
+            ProgressionSyncResult result = await ProgressionCloudSync.SyncAsync(tracker, api, "tok", "p1");
             Assert.IsTrue(result.Success);
             Assert.IsTrue(result.ResolvedConflict);
             Assert.AreEqual(3, result.ServerVersion);
             Assert.AreEqual(2, api.GetCalls);
             Assert.AreEqual(2, api.PutCalls);
 
-            // Monotonic max-merge preserved local slash=2, remote ring=4, remote rooms=5, and all achievements.
-            Assert.AreEqual(2, tracker.GetCastCount(RuneGlyph.Slash));
+            // G-Counter merge preserved devA(slash=2,rooms=2) + _legacy(slash=1,ring=4,rooms=5,boss=1,daily=1).
+            Assert.AreEqual(3, tracker.GetCastCount(RuneGlyph.Slash));
             Assert.AreEqual(4, tracker.GetCastCount(RuneGlyph.Ring));
-            Assert.AreEqual(5, tracker.State.roomsCleared);
+            Assert.AreEqual(7, tracker.State.roomsCleared);
             Assert.AreEqual(1, tracker.State.bossesDefeated);
             Assert.AreEqual(1, tracker.State.dailyRunsCompleted);
             Assert.IsTrue(tracker.IsAchievementUnlocked(AchievementCatalog.BossSlayerId));
             Assert.IsTrue(tracker.IsAchievementUnlocked(AchievementCatalog.DungeonConquerorId));
             Assert.IsTrue(tracker.IsAchievementUnlocked(AchievementCatalog.DailyWarriorId));
+        }
+
+        [Test]
+        public void MergeMonotonic_MultiDeviceGCounter_BothStart10_Add3And4_ConvergesTo17()
+        {
+            // Both start from legacy aggregate 10 casts with no deviceCounters.
+            var devA = new PlayerProgressionState { ownerPlayerId = "p1" };
+            devA.SetCastCount(RuneGlyphs.Id(RuneGlyph.Slash), 10);
+            for (int i = 0; i < 3; i++) devA.IncrementDeviceRuneCast("devA", RuneGlyph.Slash);
+
+            var devB = new PlayerProgressionState { ownerPlayerId = "p1" };
+            devB.SetCastCount(RuneGlyphs.Id(RuneGlyph.Slash), 10);
+            for (int i = 0; i < 4; i++) devB.IncrementDeviceRuneCast("devB", RuneGlyph.Slash);
+
+            Assert.AreEqual(13, devA.GetCastCount(RuneGlyphs.Id(RuneGlyph.Slash)));
+            Assert.AreEqual(14, devB.GetCastCount(RuneGlyphs.Id(RuneGlyph.Slash)));
+
+            PlayerProgressionState ab = PlayerProgressionState.MergeMonotonic(devA, devB);
+            PlayerProgressionState ba = PlayerProgressionState.MergeMonotonic(devB, devA);
+            PlayerProgressionState idempotent = PlayerProgressionState.MergeMonotonic(ab, ab);
+            PlayerProgressionState assoc = PlayerProgressionState.MergeMonotonic(
+                PlayerProgressionState.MergeMonotonic(devA, devB),
+                devA);
+
+            Assert.AreEqual(17, ab.GetCastCount(RuneGlyphs.Id(RuneGlyph.Slash)));
+            Assert.AreEqual(17, ba.GetCastCount(RuneGlyphs.Id(RuneGlyph.Slash)));
+            Assert.AreEqual(17, idempotent.GetCastCount(RuneGlyphs.Id(RuneGlyph.Slash)));
+            Assert.AreEqual(17, assoc.GetCastCount(RuneGlyphs.Id(RuneGlyph.Slash)));
+        }
+
+        [Test]
+        public async Task CloudSync_Http409Retry_TwoDevicesConvergeTo17()
+        {
+            var tracker = new RuneMasteryTracker(_storePath, deviceId: "devA", ownerPlayerId: "p1");
+            tracker.State.SetCastCount(RuneGlyphs.Id(RuneGlyph.Slash), 10);
+            for (int i = 0; i < 3; i++) tracker.RecordRuneCast(RuneGlyph.Slash);
+            Assert.AreEqual(13, tracker.GetCastCount(RuneGlyph.Slash));
+
+            PlayerProgressionDto baseServer = new PlayerProgressionDto
+            {
+                playerId = "p1",
+                progressionVersion = 1,
+                runeMastery = new List<RuneMasteryEntryDto>
+                {
+                    new RuneMasteryEntryDto { glyphId = "slash", castCount = 10 }
+                },
+                deviceCounters = new List<DeviceProgressionCounterDto>
+                {
+                    new DeviceProgressionCounterDto
+                    {
+                        deviceId = PlayerProgressionState.LegacyDeviceId,
+                        runeMastery = new List<RuneMasteryEntryDto>
+                        {
+                            new RuneMasteryEntryDto { glyphId = "slash", castCount = 10 }
+                        }
+                    }
+                }
+            };
+
+            PlayerProgressionDto devBServer = new PlayerProgressionDto
+            {
+                playerId = "p1",
+                progressionVersion = 2,
+                runeMastery = new List<RuneMasteryEntryDto>
+                {
+                    new RuneMasteryEntryDto { glyphId = "slash", castCount = 14 }
+                },
+                deviceCounters = new List<DeviceProgressionCounterDto>
+                {
+                    new DeviceProgressionCounterDto
+                    {
+                        deviceId = PlayerProgressionState.LegacyDeviceId,
+                        runeMastery = new List<RuneMasteryEntryDto>
+                        {
+                            new RuneMasteryEntryDto { glyphId = "slash", castCount = 10 }
+                        }
+                    },
+                    new DeviceProgressionCounterDto
+                    {
+                        deviceId = "devB",
+                        runeMastery = new List<RuneMasteryEntryDto>
+                        {
+                            new RuneMasteryEntryDto { glyphId = "slash", castCount = 4 }
+                        }
+                    }
+                }
+            };
+
+            int getStep = 0;
+            int putStep = 0;
+            var api = new FakeProgressionApi
+            {
+                GetHandler = _ =>
+                {
+                    getStep++;
+                    return ApiResult<PlayerProgressionDto>.Ok(200, getStep == 1 ? baseServer : devBServer);
+                },
+                PutHandler = (_, req) =>
+                {
+                    putStep++;
+                    if (putStep == 1)
+                    {
+                        return ApiResult<PlayerProgressionDto>.Fail(409, "PROGRESSION_VERSION_CONFLICT", "Conflict", false);
+                    }
+                    return ApiResult<PlayerProgressionDto>.Ok(200, new PlayerProgressionDto
+                    {
+                        playerId = "p1",
+                        progressionVersion = 3,
+                        runeMastery = req.runeMastery,
+                        deviceCounters = req.deviceCounters
+                    });
+                }
+            };
+
+            ProgressionSyncResult result = await ProgressionCloudSync.SyncAsync(tracker, api, "tok", "p1");
+            Assert.IsTrue(result.Success);
+            Assert.IsTrue(result.ResolvedConflict);
+            Assert.AreEqual(17, tracker.GetCastCount(RuneGlyph.Slash));
+        }
+
+        [Test]
+        public async Task CloudSync_RejectsOwnerMismatch_WithoutMergingOrUploading()
+        {
+            var tracker = new RuneMasteryTracker(_storePath, deviceId: "devA", ownerPlayerId: "p1");
+            tracker.RecordRuneCast(RuneGlyph.Flame);
+            Assert.AreEqual("p1", tracker.State.ownerPlayerId);
+
+            var api = new FakeProgressionApi();
+            ProgressionSyncResult result = await ProgressionCloudSync.SyncAsync(tracker, api, "tok-p2", "p2");
+
+            Assert.IsFalse(result.Success);
+            Assert.AreEqual("OWNER_MISMATCH", result.ErrorCode);
+            Assert.AreEqual(0, api.GetCalls);
+            Assert.AreEqual(0, api.PutCalls);
         }
     }
 }

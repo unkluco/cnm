@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using LightSouls.Combat;
 using LightSouls.Combat.Audio;
@@ -5,6 +6,7 @@ using LightSouls.Combat.Bosses;
 using LightSouls.Combat.Effects;
 using LightSouls.Combat.Juice;
 using LightSouls.Combat.Runes;
+using LightSouls.Common;
 using LightSouls.MapGeneration;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -14,22 +16,30 @@ namespace LightSouls.Game.Audio
     /// <summary>
     /// Auto-bootstrapping live gameplay bridge connecting Combat, Rune, Boss, Soul Light, and Room lifecycle
     /// events to CombatAudioManager, InteractiveCombatAudioDirector, and MobileHapticFeedback.
-    /// Disabled in batchmode so automated tests remain isolated.
     /// </summary>
     public sealed class GameAudioBridge : MonoBehaviour
     {
+        private const float PlayerLookupIntervalSeconds = 0.5f;
+
         private static GameAudioBridge instance;
 
         private CombatAudioManager _audio;
         private InteractiveCombatAudioDirector _director;
+        private DungeonGenerator _dungeonGenerator;
         private PlayerController _player;
         private SoulLightController _playerSoulLight;
         private HealthComponent _playerHealth;
         private BossEnemy _boss;
         private bool _inCombatRoom;
         private bool _bossPhase2;
+        private bool _isGameplayScene;
+        private float _nextPlayerLookupTime;
         private float _playerHpRatio = 1f;
         private readonly List<RoomLifecycleController> _rooms = new List<RoomLifecycleController>(16);
+
+        public static GameAudioBridge Instance => instance;
+        public int BoundRoomCount => _rooms.Count;
+        public bool HasBoundPlayer => _player != null;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         private static void ResetStatic()
@@ -38,16 +48,22 @@ namespace LightSouls.Game.Audio
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
-        private static void EnsureInstance()
+        private static void EnsureInstanceOnBoot()
         {
-            if (instance != null || Application.isBatchMode)
+            EnsureInstance();
+        }
+
+        public static GameAudioBridge EnsureInstance()
+        {
+            if (instance != null)
             {
-                return;
+                return instance;
             }
 
             var host = new GameObject("Audio_CombatAudioSystem");
             instance = host.AddComponent<GameAudioBridge>();
             DontDestroyOnLoad(host);
+            return instance;
         }
 
         private void Awake()
@@ -66,6 +82,7 @@ namespace LightSouls.Game.Audio
             CombatImpactFeedback.Impact += HandleImpact;
             PersonalSigilStore.PersonalSigilTriggered += HandlePersonalSigilTriggered;
             SceneManager.sceneLoaded += HandleSceneLoaded;
+            UpdateSceneContext(SceneManager.GetActiveScene().name);
             BindSceneObjects();
         }
 
@@ -83,13 +100,21 @@ namespace LightSouls.Game.Audio
 
         private void Update()
         {
-            if (_player == null)
+            if (!_isGameplayScene || _player != null)
             {
-                PlayerController found = FindAnyObjectByType<PlayerController>();
-                if (found != null)
-                {
-                    BindPlayer(found);
-                }
+                return;
+            }
+
+            if (Time.unscaledTime < _nextPlayerLookupTime)
+            {
+                return;
+            }
+
+            _nextPlayerLookupTime = Time.unscaledTime + PlayerLookupIntervalSeconds;
+            PlayerController found = FindAnyObjectByType<PlayerController>();
+            if (found != null)
+            {
+                BindPlayer(found);
             }
         }
 
@@ -98,6 +123,7 @@ namespace LightSouls.Game.Audio
             UnbindSceneObjects();
             _inCombatRoom = false;
             _bossPhase2 = false;
+            UpdateSceneContext(scene.name);
             if (_audio != null)
             {
                 _audio.SetCombatMusicActive(false);
@@ -109,8 +135,21 @@ namespace LightSouls.Game.Audio
             BindSceneObjects();
         }
 
+        private void UpdateSceneContext(string sceneName)
+        {
+            _isGameplayScene = string.Equals(sceneName, SceneNames.Game, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sceneName, SceneNames.Lobby, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(sceneName, SceneNames.ARArena, StringComparison.OrdinalIgnoreCase);
+            _nextPlayerLookupTime = 0f;
+        }
+
         private void BindSceneObjects()
         {
+            if (!_isGameplayScene)
+            {
+                return;
+            }
+
             PlayerController player = FindAnyObjectByType<PlayerController>();
             if (player != null)
             {
@@ -119,18 +158,96 @@ namespace LightSouls.Game.Audio
 
             BindActiveBoss();
 
+            _dungeonGenerator = FindAnyObjectByType<DungeonGenerator>();
+            if (_dungeonGenerator != null)
+            {
+                _dungeonGenerator.OnDungeonGenerated -= HandleDungeonGenerated;
+                _dungeonGenerator.OnDungeonGenerated += HandleDungeonGenerated;
+                if (_dungeonGenerator.IsGenerated)
+                {
+                    BindGeneratedRooms(_dungeonGenerator.SpawnedRooms);
+                }
+            }
+
+            if (_rooms.Count == 0)
+            {
+                BindSceneRoomsFallback();
+            }
+        }
+
+        private void HandleDungeonGenerated(DungeonRuntimeContext context)
+        {
+            UnbindRooms();
+            if (context != null && context.SpawnedRooms != null && context.SpawnedRooms.Count > 0)
+            {
+                BindGeneratedRooms(context.SpawnedRooms);
+            }
+            else
+            {
+                BindSceneRoomsFallback();
+            }
+
+            if (_player == null)
+            {
+                PlayerController player = FindAnyObjectByType<PlayerController>();
+                if (player != null)
+                {
+                    BindPlayer(player);
+                }
+            }
+            BindActiveBoss();
+        }
+
+        private void BindGeneratedRooms(IReadOnlyList<RoomModule> spawnedRooms)
+        {
+            if (spawnedRooms == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < spawnedRooms.Count; i++)
+            {
+                RoomModule module = spawnedRooms[i];
+                RoomLifecycleController room = module != null ? module.LifecycleController : null;
+                AttachRoom(room);
+            }
+        }
+
+        private void BindSceneRoomsFallback()
+        {
             RoomLifecycleController[] rooms = FindObjectsByType<RoomLifecycleController>(FindObjectsSortMode.None);
             for (int i = 0; i < rooms.Length; i++)
             {
-                RoomLifecycleController room = rooms[i];
-                if (room == null)
-                {
-                    continue;
-                }
-                room.OnRoomEnteredCombat += HandleRoomEnteredCombat;
-                room.OnRoomCleared += HandleRoomCleared;
-                _rooms.Add(room);
+                AttachRoom(rooms[i]);
             }
+        }
+
+        private void AttachRoom(RoomLifecycleController room)
+        {
+            if (room == null || _rooms.Contains(room))
+            {
+                return;
+            }
+
+            room.OnRoomEnteredCombat -= HandleRoomEnteredCombat;
+            room.OnRoomEnteredCombat += HandleRoomEnteredCombat;
+            room.OnRoomCleared -= HandleRoomCleared;
+            room.OnRoomCleared += HandleRoomCleared;
+            _rooms.Add(room);
+        }
+
+        private void UnbindRooms()
+        {
+            for (int i = 0; i < _rooms.Count; i++)
+            {
+                RoomLifecycleController room = _rooms[i];
+                if (room != null)
+                {
+                    room.OnRoomEnteredCombat -= HandleRoomEnteredCombat;
+                    room.OnRoomCleared -= HandleRoomCleared;
+                }
+            }
+            _rooms.Clear();
         }
 
         private void BindActiveBoss()
@@ -154,6 +271,12 @@ namespace LightSouls.Game.Audio
 
         private void UnbindSceneObjects()
         {
+            if (_dungeonGenerator != null)
+            {
+                _dungeonGenerator.OnDungeonGenerated -= HandleDungeonGenerated;
+                _dungeonGenerator = null;
+            }
+
             if (_player != null)
             {
                 if (_player.Combat != null)
@@ -186,16 +309,7 @@ namespace LightSouls.Game.Audio
                 _boss = null;
             }
 
-            for (int i = 0; i < _rooms.Count; i++)
-            {
-                RoomLifecycleController room = _rooms[i];
-                if (room != null)
-                {
-                    room.OnRoomEnteredCombat -= HandleRoomEnteredCombat;
-                    room.OnRoomCleared -= HandleRoomCleared;
-                }
-            }
-            _rooms.Clear();
+            UnbindRooms();
         }
 
         private void BindPlayer(PlayerController next)
