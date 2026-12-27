@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using LightSouls.Combat.Effects;
 using LightSouls.Combat.Enemies;
+using LightSouls.Combat.Runes;
 using LightSouls.Combat.UI;
 using LightSouls.Common;
 using UnityEngine;
@@ -23,10 +24,20 @@ namespace LightSouls.Combat.Bosses
         private ParticleSystem chargeAura;
         private ParticleSystem presence;
         private readonly List<(Transform part,Vector3 position,Quaternion rotation)> ornaments=new();
+        private static readonly RuneGlyph[] ClashPool =
+        {
+            RuneGlyph.Slash, RuneGlyph.Thrust, RuneGlyph.Cleave, RuneGlyph.Lightning,
+            RuneGlyph.Ring, RuneGlyph.Crescent, RuneGlyph.Wave, RuneGlyph.Flame,
+            RuneGlyph.Vortex, RuneGlyph.Ward, RuneGlyph.Wall
+        };
+
         private float nextReady, approachDeadline, pose, releasePose;
         private float encounterDamage=1f, encounterRecovery=1f;
         private int phase=1, nextSkill, activeSkill=-1, activeStage;
         private bool casting, arenaConfigured;
+        private bool clashActive;
+        private RuneGlyph clashGlyph;
+        private float clashExpiresAt, clashStaggerUntil;
 
         public BossKind Kind => kind;
         public BossDefinition Definition => definition ?? BossRoster.Get(kind);
@@ -38,9 +49,29 @@ namespace LightSouls.Combat.Bosses
         public bool IsCasting => casting;
         public string CurrentSkillName => activeSkill>=0? Definition.Skills[activeSkill].Name : string.Empty;
         public int CurrentStageCount => activeSkill>=0? Definition.Skills[activeSkill].StageCount(phase):0;
+        public bool IsClashWindowActive => clashActive && !IsDead && Time.time < clashExpiresAt;
+        public RuneGlyph ActiveClashGlyph => clashGlyph;
+        public float ClashTimeRemaining => IsClashWindowActive ? Mathf.Max(0f, clashExpiresAt - Time.time) : 0f;
+        public bool IsClashStaggered => !IsDead && Time.time < clashStaggerUntil;
         public event Action<BossEnemy> StateChanged;
         public event Action<BossEnemy,BossCastPlan> StageWarned;
         public event Action<BossEnemy,BossCastPlan,bool> StageResolved;
+        public event Action<BossEnemy,RuneGlyph,float> ClashWindowOpened;
+        public event Action<BossEnemy,RuneGlyph,bool> ClashWindowEnded;
+        public static event Action<BossEnemy,RuneGlyph,float> AnyClashWindowOpened;
+        public static event Action<BossEnemy,RuneGlyph,bool> AnyClashWindowEnded;
+
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        private static void ResetStaticEvents()
+        {
+            AnyClashWindowOpened = null;
+            AnyClashWindowEnded = null;
+        }
+
+        private void OnEnable()
+        {
+            RuneClashController.RegisterBoss(this);
+        }
 
         protected override float MaximumColliderHeight => Definition.Height;
         protected override float MaximumColliderRadius => Definition.Radius;
@@ -103,11 +134,13 @@ namespace LightSouls.Combat.Bosses
         protected override void Update()
         {
             if(IsDead)return;
+            if(clashActive && Time.time>=clashExpiresAt)CloseClashWindow(false);
             if(!casting && phase==1 && MaxHealth>0 && CurrentHealth<=MaxHealth*.5f)
             {
                 phase=2; VfxFactory.SpellImpact(transform.position,Definition.Radius*1.9f,Definition.Accent,Definition.Element);
                 if(presence!=null){var emission=presence.emission;emission.rateOverTime=22f;}
                 nextReady=Mathf.Max(nextReady,Time.time+.65f);approachDeadline=nextReady+1.6f;
+                OpenClashWindow(PickRandomClashGlyph(),1.25f);
                 StateChanged?.Invoke(this);
             }
             if(casting && !CanResolve())CancelCast();
@@ -117,7 +150,7 @@ namespace LightSouls.Combat.Bosses
 
         protected override void HandleBehavior(float distanceToPlayer)
         {
-            if(!CanResolve() || casting){StopMoving();return;}
+            if(IsClashStaggered || !CanResolve() || casting){StopMoving();return;}
             if(distanceToPlayer>Definition.PreferredDistance+1.4f && Time.time<approachDeadline && _agent.isOnNavMesh)
             {
                 Vector3 p=arena.Clamp(_playerTransform.position,kind==BossKind.Aurex?4.8f:Mathf.Max(3.6f,Definition.Radius+2f));
@@ -163,6 +196,8 @@ namespace LightSouls.Combat.Bosses
                 if(CombatVfxBudget.AllowSecondaryDetail)
                     chargeAura=VfxFactory.Aura(transform,Definition.Accent,22f,Definition.Radius*.65f,
                         Vector3.up*Definition.Height*.62f,.36f,.9f,"VFX_BossCharge");
+                if(windup>=1.15f || skillIndex>=2 || castPhase>=2)
+                    OpenClashWindow(PickRandomClashGlyph(),Mathf.Min(1.25f,windup));
                 StateChanged?.Invoke(this);StageWarned?.Invoke(this,plan);
 
                 float elapsed=0;releasePose=0;
@@ -171,6 +206,7 @@ namespace LightSouls.Combat.Bosses
                     elapsed+=Time.deltaTime;pose=Mathf.Clamp01(elapsed/windup);
                     yield return null;
                 }
+                if(clashActive)CloseClashWindow(false);
                 ClearWarnings();
                 if(!CanResolve())break;
                 pose=0;releasePose=1;
@@ -302,7 +338,46 @@ namespace LightSouls.Combat.Bosses
             }
         }
 
-        private bool CanResolve() => !IsDead && !IsStunned && _playerTransform!=null && _playerController!=null && !_playerController.IsDead;
+        private static RuneGlyph PickRandomClashGlyph() => ClashPool[UnityEngine.Random.Range(0, ClashPool.Length)];
+
+        public void OpenClashWindow(RuneGlyph glyph, float durationSeconds = 1.25f)
+        {
+            if (IsDead || durationSeconds <= 0f || float.IsNaN(durationSeconds) || float.IsInfinity(durationSeconds))
+                return;
+            if (clashActive) CloseClashWindow(false);
+            clashActive = true;
+            clashGlyph = glyph;
+            clashExpiresAt = Time.time + durationSeconds;
+            ClashWindowOpened?.Invoke(this, clashGlyph, durationSeconds);
+            AnyClashWindowOpened?.Invoke(this, clashGlyph, durationSeconds);
+        }
+
+        private void CloseClashWindow(bool succeeded)
+        {
+            if (!clashActive) return;
+            RuneGlyph endedGlyph = clashGlyph;
+            clashActive = false;
+            clashExpiresAt = 0f;
+            ClashWindowEnded?.Invoke(this, endedGlyph, succeeded);
+            AnyClashWindowEnded?.Invoke(this, endedGlyph, succeeded);
+        }
+
+        public bool TryInterruptByClash(RuneGlyph drawnGlyph, GameObject attacker, float staggerSeconds = 3f, float exposeMultiplier = 1.25f)
+        {
+            if (!IsClashWindowActive || drawnGlyph != clashGlyph)
+                return false;
+            CloseClashWindow(true);
+            if (casting) CancelCast();
+            float safeStagger = Mathf.Max(0.1f, staggerSeconds);
+            clashStaggerUntil = Time.time + safeStagger;
+            nextReady = Mathf.Max(nextReady, clashStaggerUntil);
+            HealthComponent health = _health != null ? _health : GetComponent<HealthComponent>();
+            if (health != null) health.Expose(exposeMultiplier, safeStagger);
+            StateChanged?.Invoke(this);
+            return true;
+        }
+
+        private bool CanResolve() => !IsDead && !IsStunned && Time.time >= clashStaggerUntil && _playerTransform!=null && _playerController!=null && !_playerController.IsDead;
         private void StopMoving(){if(_agent!=null && _agent.enabled && _agent.isOnNavMesh)_agent.isStopped=true;}
 
         private void ClearWarnings()
@@ -320,18 +395,31 @@ namespace LightSouls.Combat.Bosses
 
         private void CancelCast()
         {
+            CloseClashWindow(false);
             if(cast!=null)StopCoroutine(cast);
             VfxFactory.ReleaseTrail(gameObject);FinishCast(1.15f);
         }
 
         protected override void HandleDied(IDamageable damageable)
         {
+            CloseClashWindow(false);
             CancelCast();VfxFactory.SpellImpact(transform.position,Definition.Radius*2f,Definition.Accent,Definition.Element);
             if(presence!=null)presence.Stop(true,ParticleSystemStopBehavior.StopEmittingAndClear);
             base.HandleDied(damageable);
         }
 
-        protected override void OnDestroy(){ClearWarnings();base.OnDestroy();}
-        private void OnDisable(){if(casting)CancelCast();else ClearWarnings();}
+        protected override void OnDestroy()
+        {
+            CloseClashWindow(false);
+            RuneClashController.UnregisterBoss(this);
+            ClearWarnings();
+            base.OnDestroy();
+        }
+        private void OnDisable()
+        {
+            CloseClashWindow(false);
+            RuneClashController.UnregisterBoss(this);
+            if(casting)CancelCast();else ClearWarnings();
+        }
     }
 }

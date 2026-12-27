@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using LightSouls.Combat.Juice;
 using LightSouls.Combat.Runes;
 using LightSouls.Combat.Weapons;
 using LightSouls.Common;
+using LightSouls.Common.Localization;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
@@ -56,8 +58,9 @@ namespace LightSouls.Combat.UI
         private GameObject useButton;
         private Image useIcon;
         private Vector2 interactOriginal;
-        private Text useLabel,title,status,sensitivityLabel,padHint;
-        private Image padFrame;
+        private Text useLabel,title,status,sensitivityLabel,padHint,soulLightLabel;
+        private Image padFrame,soulLightFill;
+        private SoulLightController soulLight;
         private RuneGesturePad pad;
         private readonly Card[] cards=new Card[RuneSkillCatalog.SkillsPerWeapon];
         private bool flexible,processing,hadSurface;
@@ -145,6 +148,14 @@ namespace LightSouls.Combat.UI
 
             var header=DarkVitalityBar.Image(root,"RuneHeader",new Vector2(0,281),new Vector2(552,42),DarkFantasyTheme.Ink);
             DarkFantasyTheme.FramePanel(header,new Color32(26,35,47,242));
+            var soulBg=DarkVitalityBar.Image(root,"SoulLightBar",new Vector2(0,313),new Vector2(552,18),new Color32(16,22,30,235));
+            DarkFantasyTheme.FramePanel(soulBg,new Color32(22,30,42,240));
+            soulLightFill=DarkVitalityBar.Image(soulBg.transform,"SoulLightFill",Vector2.zero,new Vector2(544,12),DarkFantasyTheme.Gold);
+            soulLightFill.type=Image.Type.Filled;
+            soulLightFill.fillMethod=Image.FillMethod.Horizontal;
+            soulLightFill.fillOrigin=0;
+            soulLightFill.fillAmount=0.4f;
+            soulLightLabel=DarkVitalityBar.Label(soulBg.transform,"SoulLightLabel","Hồn Quang",Vector2.zero,new Vector2(536,16),12,DarkFantasyTheme.Ivory,bold:true);
             title=DarkVitalityBar.Label(header.transform,"WeaponRunes","ẤN THUẬT",new Vector2(-48,0),new Vector2(430,33),20,DarkFantasyTheme.Gold,TextAnchor.MiddleLeft,true);
             var sensitivity=DarkVitalityBar.Image(header.transform,"Sensitivity",new Vector2(222,0),new Vector2(96,31),DarkFantasyTheme.Action);
             sensitivity.raycastTarget=true;
@@ -186,10 +197,65 @@ namespace LightSouls.Combat.UI
 
         public void SetPlayer(PlayerController next)
         {
-            if(player!=next){requestToken++;pad?.Cancel();player=next;shownWeapon=null;shownKit=Array.Empty<RuneSkill>();}
+            if(player!=next)
+            {
+                EndBulletTime();
+                UnhookSoulLight();
+                requestToken++;pad?.Cancel();player=next;shownWeapon=null;shownKit=Array.Empty<RuneSkill>();
+                HookSoulLight();
+            }
             if(Combat!=null)Combat.SetRuneInputMode(true);
             Refresh(true);
             if(Combat!=null)RuneInferenceRuntime.WarmUp();
+        }
+
+        private void HookSoulLight()
+        {
+            if(player==null)return;
+            soulLight=SoulLightController.GetOrAdd(player.gameObject);
+            if(soulLight!=null)
+            {
+                soulLight.SoulLightChanged+=HandleSoulLightChanged;
+                soulLight.BulletTimeChanged+=HandleBulletTimeChanged;
+                HandleSoulLightChanged(soulLight.CurrentSoulLight,SoulLightController.MaxSoulLight);
+                HandleBulletTimeChanged(soulLight.IsBulletTimeActive);
+            }
+            player.OnWeaponChanged+=HandlePlayerWeaponChanged;
+        }
+
+        private void UnhookSoulLight()
+        {
+            if(soulLight!=null)
+            {
+                soulLight.SoulLightChanged-=HandleSoulLightChanged;
+                soulLight.BulletTimeChanged-=HandleBulletTimeChanged;
+                soulLight=null;
+            }
+            if(player!=null)player.OnWeaponChanged-=HandlePlayerWeaponChanged;
+        }
+
+        private void HandleSoulLightChanged(float current,float max)
+        {
+            if(soulLightFill!=null)soulLightFill.fillAmount=max>0f?Mathf.Clamp01(current/max):0f;
+            if(soulLightLabel!=null)
+                soulLightLabel.text=LocalizationService.Format("combat.soul_light","Hồn Quang {0}/{1}",Mathf.RoundToInt(current),Mathf.RoundToInt(max));
+        }
+
+        private void HandleBulletTimeChanged(bool active)
+        {
+            if(soulLightFill!=null)soulLightFill.color=active?Teal:DarkFantasyTheme.Gold;
+        }
+
+        private void HandlePlayerWeaponChanged(WeaponDataSO weapon)=>EndBulletTime();
+
+        internal void EndBulletTime()
+        {
+            if(soulLight!=null)soulLight.EndBulletTime();
+        }
+
+        private void OnDisable()
+        {
+            EndBulletTime();
         }
 
         private void Update()
@@ -202,7 +268,15 @@ namespace LightSouls.Combat.UI
             if(root.gameObject.activeSelf&&!processing&&!pad.IsDrawing&&Time.unscaledTime>=messageUntil)
             {
                 pad.ClearInk();
-                status.text=RuneInferenceRuntime.Busy?"Đang chuẩn bị cổ ngữ…":"Vẽ một nét theo mẫu";status.color=DarkFantasyTheme.Muted;
+                if(RuneClashController.HasActiveClashWindow(out _,out RuneGlyph clashGlyph,out float rem))
+                {
+                    status.text=LocalizationService.Format("combat.clash.prompt","PHÁ ẤN: Vẽ {0} ({1:0.0}s)",RuneGlyphs.Name(clashGlyph),rem);
+                    status.color=DarkFantasyTheme.Gold;
+                }
+                else
+                {
+                    status.text=RuneInferenceRuntime.Busy?"Đang chuẩn bị cổ ngữ…":"Vẽ một nét theo mẫu";status.color=DarkFantasyTheme.Muted;
+                }
             }
             if(padHint!=null)padHint.enabled=!pad.HasInk&&!processing;
         }
@@ -266,6 +340,11 @@ namespace LightSouls.Combat.UI
             {
                 ShowStatus(RuneInferenceRuntime.Busy||processing?"Đang đọc ấn…":"Chưa thể thi triển",DarkFantasyTheme.Muted,.5f);return false;
             }
+            if(player!=null&&player.InLockedCombat)
+            {
+                if(soulLight==null)soulLight=SoulLightController.GetOrAdd(player.gameObject);
+                if(soulLight!=null)soulLight.TryBeginBulletTime();
+            }
             lastLiveHintTitle=string.Empty;nextLiveHintTime=0f;
             LastCastSucceeded=false;ShowStatus("Thả tay để thi triển",Teal,10f);return true;
         }
@@ -296,6 +375,7 @@ namespace LightSouls.Combat.UI
 
         internal bool SubmitStroke(IReadOnlyList<Vector2> points,int revision,WeaponDataSO weapon)
         {
+            EndBulletTime();
             LastCastSucceeded=false;
             if(!CanContinueStroke(revision,weapon)||processing||RuneInferenceRuntime.Busy){pad.ClearInk();return false;}
             if(!RuneRasterizer.IsValid(points))
@@ -306,7 +386,10 @@ namespace LightSouls.Combat.UI
             }
             processing=true;pendingCanceled=false;pendingRevision=revision;pendingWeapon=weapon;int token=++requestToken;
             ShowStatus("Đang đọc ấn…",Teal,10f);
-            Analyze(points,revision,weapon,token,Threshold,RuneReferenceBank.Mask(Combat.CurrentRuneSkills));return true;
+            int allowedMask=RuneReferenceBank.Mask(Combat.CurrentRuneSkills);
+            if(RuneClashController.HasActiveClashWindow(out _,out RuneGlyph clashGlyph,out _))
+                allowedMask|=1<<(int)clashGlyph;
+            Analyze(points,revision,weapon,token,Threshold,allowedMask);return true;
         }
 
         private async void Analyze(IReadOnlyList<Vector2> points,int revision,WeaponDataSO weapon,int token,float threshold,int allowedMask)
@@ -314,6 +397,8 @@ namespace LightSouls.Combat.UI
             RuneMatch result;
             try
             {
+                if(RuneClashController.HasActiveClashWindow(out _,out RuneGlyph clashGlyph,out _))
+                    allowedMask|=1<<(int)clashGlyph;
                 if(useOpenSetProfile&&EnsureOpenSetProfileLoaded())
                 {
                     RuneV2RecognitionOptions baseOpts=loadedOpenSetProfile.RecommendedOptions;
@@ -337,9 +422,11 @@ namespace LightSouls.Combat.UI
             LastFeedback=RuneFeedbackFormatter.FormatMatch(result);
             if(result.Accepted)
             {
-                LastCastSucceeded=Combat.TryCastRune(result.Glyph,out string feedback);
-                pad.Tint(LastCastSucceeded?Accept:Reject);
-                ShowStatus(LastCastSucceeded?feedback+" · Khớp "+Mathf.RoundToInt(result.Score*100)+"%":feedback,LastCastSucceeded?Accept:Reject,1.35f);
+                LastCastSucceeded=Combat.TryCastRune(result.Glyph,result.Score,out string feedback);
+                bool isPerfect=LastCastSucceeded&&PerfectInkEvaluator.Evaluate(result).IsPerfect;
+                Color tint=isPerfect?DarkFantasyTheme.Gold:LastCastSucceeded?Accept:Reject;
+                pad.Tint(tint);
+                ShowStatus(LastCastSucceeded?feedback+" · Khớp "+Mathf.RoundToInt(result.Score*100)+"%":feedback,tint,1.35f);
                 lastRefresh=0;Refresh(false);
                 return;
             }
@@ -348,6 +435,8 @@ namespace LightSouls.Combat.UI
 
         private void OnDestroy()
         {
+            EndBulletTime();
+            UnhookSoulLight();
             requestToken++;
             if(ActiveInstance==this)ActiveInstance=null;
         }
@@ -391,7 +480,7 @@ namespace LightSouls.Combat.UI
             points.Add(p);ink.SetPoints(points);
             if(owner!=null&&points.Count>=6)owner.UpdateLiveStrokeHint(points);
         }
-        internal void Cancel(){IsDrawing=false;points.Clear();ClearInk();if(owner!=null)owner.ResetLiveStrokeHint();}
+        internal void Cancel(){IsDrawing=false;points.Clear();ClearInk();if(owner!=null){owner.ResetLiveStrokeHint();owner.EndBulletTime();}}
         internal void SetInk(IReadOnlyList<Vector2> path,Color tint){ink.color=tint;ink.SetPoints(path);}
         internal void Tint(Color tint){ink.color=tint;}
         internal void ClearInk(){if(ink!=null)ink.SetPoints(null);}

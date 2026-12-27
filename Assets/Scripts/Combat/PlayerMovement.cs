@@ -3,7 +3,11 @@ using System.Collections;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using LightSouls.Common;
+using LightSouls.Common.Localization;
 using LightSouls.Combat.Effects;
+using LightSouls.Combat.Juice;
+using LightSouls.Combat.Runes;
+using LightSouls.Combat.UI;
 
 namespace LightSouls.Combat
 {
@@ -80,6 +84,11 @@ namespace LightSouls.Combat
         private bool _isDashing = false;
         private float _lastDashTime = -999f;
         private Vector3 _dashDirection;
+        private const float PerfectDashCooldown = 0.65f;
+        private const float PerfectDashScanRadius = 3.2f;
+        private const float PerfectDashBossScanRadius = 6f;
+        private readonly Collider[] _threatBuffer = new Collider[16];
+        private float _nextPerfectDashReadyAt = -999f;
 
         // Góc gốc của cánh tay phải khi giương vũ khí (Combat Stance)
         private Quaternion _rightArmDefaultRotation = Quaternion.Euler(-35f, -8f, 12f);
@@ -109,6 +118,8 @@ namespace LightSouls.Combat
         }
 
         public event Action OnDashExecuted;
+        public event Action<Vector3> OnPerfectDash;
+        public int PerfectDashCount { get; private set; }
 
         private void Awake()
         {
@@ -222,6 +233,7 @@ namespace LightSouls.Combat
             StartCoroutine(DashRoutine());
 
             OnDashExecuted?.Invoke();
+            TryEvaluatePerfectDash();
 
             // Rung phản hồi nếu thiết bị hỗ trợ
             if (GameSettings.VibrationEnabled)
@@ -230,6 +242,55 @@ namespace LightSouls.Combat
                 Handheld.Vibrate();
                 #endif
             }
+            return true;
+        }
+
+        private void TryEvaluatePerfectDash()
+        {
+            if (Time.time < _nextPerfectDashReadyAt) return;
+
+            int hitCount = Physics.OverlapSphereNonAlloc(transform.position, PerfectDashScanRadius, _threatBuffer, 1 << 10, QueryTriggerInteraction.Collide);
+            for (int i = 0; i < hitCount; i++)
+            {
+                if (_threatBuffer[i] != null)
+                {
+                    TryTriggerPerfectDash(_threatBuffer[i].transform.position);
+                    return;
+                }
+            }
+
+            float scanSq = PerfectDashScanRadius * PerfectDashScanRadius;
+            ArcaneTelegraph[] telegraphs = FindObjectsByType<ArcaneTelegraph>(FindObjectsSortMode.None);
+            for (int i = 0; i < telegraphs.Length; i++)
+            {
+                ArcaneTelegraph telegraph = telegraphs[i];
+                if (telegraph == null || telegraph.Style != TelegraphStyle.Danger || !telegraph.IsVisible) continue;
+                Vector3 delta = telegraph.transform.position - transform.position;
+                delta.y = 0f;
+                if (delta.sqrMagnitude <= scanSq)
+                {
+                    TryTriggerPerfectDash(telegraph.transform.position);
+                    return;
+                }
+            }
+
+            if (RuneClashController.FindCastingBossThreat(transform.position, PerfectDashBossScanRadius, out Vector3 bossThreatPos))
+            {
+                TryTriggerPerfectDash(bossThreatPos);
+            }
+        }
+
+        public bool TryTriggerPerfectDash(Vector3 threatPosition)
+        {
+            if (Time.time < _nextPerfectDashReadyAt) return false;
+            _nextPerfectDashReadyAt = Time.time + PerfectDashCooldown;
+            PerfectDashCount++;
+            SoulLightController.AddSoulLightFor(gameObject, SoulLightController.PerfectDashGain);
+            VfxFactory.Ring(transform.position, DarkFantasyTheme.Gold, 1.5f, 0.35f, 24);
+            VfxFactory.Burst(transform.position + Vector3.up * 0.9f, DarkFantasyTheme.Gold, 14, 4.2f, 0.16f, 0.38f, 0.2f);
+            CombatImpactFeedback.Emit(transform.position, 0.45f);
+            CombatToast.Show(LocalizationService.Get("combat.perfect_dash", "LƯỚT HOÀN HẢO! +25 Hồn Quang"));
+            OnPerfectDash?.Invoke(threatPosition);
             return true;
         }
 

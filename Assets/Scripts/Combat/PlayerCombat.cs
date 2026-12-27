@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using LightSouls.Common;
+using LightSouls.Common.Localization;
 using LightSouls.Combat.Weapons;
 using LightSouls.Combat.Inventory;
 using LightSouls.Combat.Items;
 using LightSouls.Combat.Effects;
+using LightSouls.Combat.Juice;
 using LightSouls.Combat.Stats;
 using LightSouls.Combat.Runes;
 
@@ -42,6 +44,7 @@ namespace LightSouls.Combat
         private PlayerMovement _movement;
         private PlayerInventory _inventory;
         private AimRangeIndicator _aimIndicator;
+        private SoulLightController _soulLight;
         private bool _isInputActive = true;
         private bool _runeInputMode;
         private int _runeContextVersion;
@@ -99,12 +102,14 @@ namespace LightSouls.Combat
         /// <summary>Phát sự kiện khi Player thực hiện một đòn tấn công.</summary>
         public event Action OnAttackExecuted;
         public event Action<RuneSkill> OnRuneCast;
+        public event Action<RuneSkill, PerfectInkResult> OnRuneCastDetailed;
 
         private void Awake()
         {
             _movement = GetComponent<PlayerMovement>();
             _inventory = GetComponent<PlayerInventory>();
             _aimIndicator = GetComponent<AimRangeIndicator>() ?? gameObject.AddComponent<AimRangeIndicator>();
+            _soulLight = SoulLightController.GetOrAdd(gameObject);
 
             if (attackOrigin == null)
             {
@@ -295,6 +300,7 @@ namespace LightSouls.Combat
                 }
             }
 
+            if (_soulLight != null) _soulLight.EndBulletTime();
             _activeWeapon.SetData(data);
             _activeWeapon.OnEquipped();
 
@@ -303,6 +309,7 @@ namespace LightSouls.Combat
 
         public void UnequipCurrentWeapon()
         {
+            if (_soulLight != null) _soulLight.EndBulletTime();
             _runeContextVersion++;
             if (_aimIndicator != null) _aimIndicator.Hide();
             if (_activeWeaponInstance != null)
@@ -361,10 +368,19 @@ namespace LightSouls.Combat
         /// calls this after a successful model result. Cooldowns persist in
         /// RunState across item swaps and scene changes.
         /// </summary>
-        public bool TryCastRune(RuneGlyph glyph,out string feedback)
+        public bool TryCastRune(RuneGlyph glyph,out string feedback)=>TryCastRune(glyph,-1f,out feedback);
+
+        public bool TryCastRune(RuneGlyph glyph,float cosineScore,out string feedback)
         {
             feedback="Không thể thi triển";
             if(!RuneInputReady)return false;
+            if(RuneClashController.TryResolveClash(glyph,gameObject,out _,out string clashFeedback))
+            {
+                OnAttackExecuted?.Invoke();
+                feedback=clashFeedback;
+                return true;
+            }
+            PerfectInkResult perfect=PerfectInkEvaluator.Evaluate(cosineScore);
             if(glyph==RuneSkillCatalog.DashSkill.Glyph)
             {
                 var dodge=RuneSkillCatalog.DashSkill;
@@ -373,7 +389,18 @@ namespace LightSouls.Combat
                 // Do not share the attack lock: a defensive dodge must remain
                 // usable immediately after an attack, and swapping cannot reset it.
                 if(_movement==null||!_movement.TryPerformDash())return false;
-                OnRuneCast?.Invoke(dodge);feedback=dodge.Name;return true;
+                if(perfect.IsPerfect)
+                {
+                    SoulLightController.AddSoulLightFor(gameObject,perfect.SoulLightGain);
+                    VfxFactory.Burst(transform.position+Vector3.up*.9f,DarkFantasyTheme.Gold,14,4.2f,.16f,.38f,.2f);
+                    VfxFactory.Ring(transform.position,DarkFantasyTheme.Gold,1.4f,.35f,24);
+                    feedback=LocalizationService.Get("combat.perfect_ink.badge","Hoàn Mỹ")+" · "+dodge.Name;
+                }
+                else
+                {
+                    feedback=dodge.Name;
+                }
+                OnRuneCast?.Invoke(dodge);OnRuneCastDetailed?.Invoke(dodge,perfect);return true;
             }
             if(ConsumableSelected){feedback="Chọn vũ khí để thi triển chiêu";return false;}
             var data=CurrentWeaponData;var skill=RuneSkillCatalog.Find(data,glyph);
@@ -396,18 +423,34 @@ namespace LightSouls.Combat
             if(skill.Basic)recovery=Mathf.Max(recovery,cooldown);
             if(data.Type==WeaponType.Melee&&skill.Form==RuneForm.Weapon)
                 recovery=Mathf.Max(recovery,(data.StrikeCount+skill.ExtraHits-1)*data.StrikeInterval+.32f);
-            if(!RuneSkillExecutor.Execute(_activeWeapon,attackOrigin,aim,target,enemyLayer,gameObject,skill,cooldown,out feedback))
+            RuneSkill castSkill=perfect.IsPerfect?PerfectInkEvaluator.CreateEmpoweredSkill(skill,perfect):skill;
+            if(perfect.IsPerfect)
+            {
+                cooldown*=perfect.CooldownMultiplier;
+                recovery*=perfect.CooldownMultiplier;
+            }
+            if(!RuneSkillExecutor.Execute(_activeWeapon,attackOrigin,aim,target,enemyLayer,gameObject,castSkill,cooldown,out feedback))
             {
                 if(string.IsNullOrEmpty(feedback))feedback="Chưa thể thi triển "+skill.Name;
                 return false;
+            }
+            if(perfect.IsPerfect)
+            {
+                SoulLightController.AddSoulLightFor(gameObject,perfect.SoulLightGain);
+                VfxFactory.Burst(transform.position+Vector3.up*.9f,DarkFantasyTheme.Gold,18,4.6f,.18f,.42f,.2f);
+                VfxFactory.Ring(transform.position,DarkFantasyTheme.Gold,1.65f,.38f,24);
+                feedback=LocalizationService.Get("combat.perfect_ink.badge","Hoàn Mỹ")+" · "+skill.Name;
+            }
+            else
+            {
+                feedback=skill.Name;
             }
             RunState.StartCooldown(RuneKey(data,skill),Mathf.Max(cooldown,recovery));
             RunState.StartCooldown(GlobalAttackKey,recovery);
             RunState.StartCooldown("weapon."+data.ItemId,recovery);
             RunState.StartCooldown(RuneSkillExecutor.FamilyKey(skill),RuneSkillExecutor.FamilyDelay(skill));
             if(range>.05f)_aimIndicator.Show(range);
-            OnAttackExecuted?.Invoke();OnRuneCast?.Invoke(skill);
-            feedback=skill.Name;
+            OnAttackExecuted?.Invoke();OnRuneCast?.Invoke(skill);OnRuneCastDetailed?.Invoke(skill,perfect);
             if(GameSettings.VibrationEnabled)
             {
                 #if UNITY_ANDROID && !UNITY_EDITOR
