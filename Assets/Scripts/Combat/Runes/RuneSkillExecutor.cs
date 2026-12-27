@@ -16,18 +16,38 @@ namespace LightSouls.Combat.Runes
     {
         public readonly RuneSkill Skill;
         private readonly HashSet<IDamageable> affected=new HashSet<IDamageable>();
-        private bool chained,charmed;
-        private float healed;
-        public RuneImpact(RuneSkill skill){Skill=skill;}
+        private readonly bool bonusArmorExpose;
+        private readonly float exposeMultiplier;
+        private readonly float exposeDuration;
+        private readonly UltimateBonus? ultimateBonus;
+        private bool chained,charmed,ultChained;
+        private float healed,ultHealed;
+        public RuneImpact(RuneSkill skill,bool bonusArmorExpose=false,float exposeMultiplier=1.15f,float exposeDuration=3f,UltimateBonus? ultimateBonus=null)
+        {
+            Skill=skill;
+            this.bonusArmorExpose=bonusArmorExpose;
+            this.exposeMultiplier=exposeMultiplier;
+            this.exposeDuration=exposeDuration;
+            this.ultimateBonus=ultimateBonus;
+        }
 
         public void OnHit(WeaponHitContext context)
         {
-            if(Skill.Effect==RuneEffect.None||context.DamageDealt<=0||context.Attacker==null||context.Target==null||
+            if(context.DamageDealt<=0||context.Attacker==null||context.Target==null||
                 !affected.Add(context.Damageable))return;
-            float power=Skill.Power,duration=Skill.Duration;
             var enemy=context.Target.GetComponent<EnemyBase>();
             var health=context.Target.GetComponent<HealthComponent>();
             Color color=context.Weapon!=null?context.Weapon.WeaponColor:DarkFantasyTheme.Gold;
+            if(bonusArmorExpose&&health!=null&&context.Damageable!=null&&!context.Damageable.IsDead)
+            {
+                health.Expose(Mathf.Clamp(exposeMultiplier,1.08f,1.25f),Mathf.Min(exposeDuration,4f));
+            }
+            if(ultimateBonus.HasValue)
+            {
+                ApplyUltimateBonus(context,health,color,ultimateBonus.Value);
+            }
+            if(Skill.Effect==RuneEffect.None)return;
+            float power=Skill.Power,duration=Skill.Duration;
             bool applied=false;
             if(Skill.Effect==RuneEffect.Leech)
             {
@@ -103,6 +123,39 @@ namespace LightSouls.Combat.Runes
             if(applied)VfxFactory.Ring(context.Target.transform.position,color,1.05f,.32f,20);
         }
 
+        private void ApplyUltimateBonus(WeaponHitContext context,HealthComponent health,Color color,UltimateBonus bonus)
+        {
+            switch(bonus)
+            {
+                case UltimateBonus.Leech:
+                    var ownerHealth=context.Attacker.GetComponent<HealthComponent>();
+                    if(ownerHealth!=null&&!ownerHealth.IsDead)
+                    {
+                        float amount=Mathf.Min(context.DamageDealt*0.18f,Mathf.Max(0f,PersonalSigilUltimateComposer.MaxBonusHeal-ultHealed));
+                        if(amount>0f)
+                        {
+                            float previous=ownerHealth.CurrentHealth;
+                            ownerHealth.Heal(amount);
+                            ultHealed+=Mathf.Max(0f,ownerHealth.CurrentHealth-previous);
+                        }
+                    }
+                    break;
+                case UltimateBonus.Expose:
+                    if(health!=null&&context.Damageable!=null&&!context.Damageable.IsDead)
+                    {
+                        health.Expose(1.18f,3.5f);
+                    }
+                    break;
+                case UltimateBonus.Chain:
+                    if(!ultChained&&context.Damageable!=null&&!context.Damageable.IsDead)
+                    {
+                        ultChained=true;
+                        Chain(context,color,0.45f);
+                    }
+                    break;
+            }
+        }
+
         private static bool Chain(WeaponHitContext context,Color color,float power)
         {
             Vector3 origin=context.Target.transform.position;
@@ -127,6 +180,8 @@ namespace LightSouls.Combat.Runes
     {
         private const int EnvironmentMask=1<<8,MaximumAreaTargets=6;
         private static readonly object FocusSource=new object();
+        private static readonly List<SoulGemId> ActiveGemBuffer=new List<SoulGemId>(SoulGemState.MaxSocketsPerWeapon);
+        private static readonly Collider[] PullOverlapBuffer=new Collider[24];
 
         public static WeaponCastKind TacticalKind(RuneForm form)=>form switch
         {
@@ -200,8 +255,20 @@ namespace LightSouls.Combat.Runes
                 return true;
             }
             skill=ApplyResonance(owner,skill);
-            var impact=new RuneImpact(skill);
-            if(skill.Form==RuneForm.Weapon)return weapon.ExecuteRuneAttack(attackOrigin,direction,enemyLayer,owner,skill,impact);
+            SoulGemState.GetSocketedGems(data.ItemId,ActiveGemBuffer);
+            SoulGemMutationPlan gemPlan=SoulGemMutator.ApplyMutations(skill,ActiveGemBuffer);
+            skill=gemPlan.MutatedSkill;
+            var impact=new RuneImpact(skill,gemPlan.TriggerArmorExpose,gemPlan.ExposeMultiplier,gemPlan.ExposeDuration);
+            if(skill.Form==RuneForm.Weapon)
+            {
+                bool castOk=weapon.ExecuteRuneAttack(attackOrigin,direction,enemyLayer,owner,skill,impact);
+                if(castOk)
+                {
+                    Vector3 weaponFocus=owner.transform.position+direction*2.5f;
+                    ApplySoulGemZoneEffects(owner,data,weaponFocus,enemyLayer,gemPlan);
+                }
+                return castOk;
+            }
             weapon.PlayRuneVisual(attackOrigin,direction,skill);
             Vector3 origin=owner.transform.position,center=origin;
             float range=Mathf.Clamp(skill.Reach(data),.7f,14f);
@@ -232,8 +299,91 @@ namespace LightSouls.Combat.Runes
                 VfxFactory.SpellImpact(center,radius,data.WeaponColor,data.Vfx.element);
                 ArcaneTelegraph.Circle("Rune_Nova",center,radius,data.WeaponColor,.42f,data.Vfx.element,TelegraphStyle.Impact);
             }
+            ApplySoulGemZoneEffects(owner,data,center,enemyLayer,gemPlan);
             AttackArea(data,owner,origin,center,direction,radius,skill.Arc,width,skill.Form,enemyLayer,skill,impact);
             return true;
+        }
+
+        public static bool ExecutePersonalSigilUltimate(
+            WeaponBase weapon,
+            Transform attackOrigin,
+            Vector3 direction,
+            Transform target,
+            LayerMask enemyLayer,
+            GameObject owner,
+            PersonalSigilUltimateSpec spec,
+            out string feedback)
+        {
+            feedback=string.Empty;
+            if(weapon==null||weapon.Data==null||owner==null)return false;
+            direction=WeaponTactics.Flat(direction);
+            ResolvedUltimateStats stats=PersonalSigilUltimateComposer.Compose(spec);
+            RuneSkill ultSkill=PersonalSigilUltimateComposer.ToRuneSkill(spec);
+            Vector3 origin=attackOrigin!=null?attackOrigin.position:owner.transform.position;
+            origin.y=owner.transform.position.y;
+            Vector3 center=origin;
+            if(spec.Form!=UltimateForm.Nova&&stats.Range>0f)
+            {
+                float distance=target!=null?Mathf.Min(stats.Range,Vector3.Distance(origin,target.position)):Mathf.Min(stats.Range,5.0f);
+                center=origin+direction*ClipTravel(origin,direction,distance);
+                if(target!=null&&!Physics.Linecast(origin+Vector3.up*.85f,target.position+Vector3.up*.85f,EnvironmentMask,QueryTriggerInteraction.Ignore))
+                    center=new Vector3(target.position.x,origin.y,target.position.z);
+            }
+
+            if(spec.Form==UltimateForm.Vortex)
+            {
+                PullEnemiesToward(center,stats.Radius+1f,2.6f,enemyLayer);
+            }
+
+            if(Application.isPlaying)
+            {
+                VfxFactory.SpellImpact(center,stats.Radius,stats.AccentColor,stats.VfxElement);
+                ArcaneTelegraph.Circle("PersonalSigil_Ult",center,stats.Radius,stats.AccentColor,.55f,stats.VfxElement,TelegraphStyle.Impact);
+            }
+
+            var impact=new RuneImpact(ultSkill,ultimateBonus:spec.Bonus);
+            AttackArea(weapon.Data,owner,origin,center,direction,stats.Radius,360f,0f,ultSkill.Form,enemyLayer,ultSkill,impact);
+            CombatImpactFeedback.Emit(center,0.85f);
+            feedback=LocalizationService.Get("sigil.cast.triggered","Personal Sigil Unleashed!");
+            return true;
+        }
+
+        private static void ApplySoulGemZoneEffects(GameObject owner,WeaponDataSO data,Vector3 center,LayerMask enemyLayer,SoulGemMutationPlan plan)
+        {
+            if(plan.ActiveGemCount<=0)return;
+            if(plan.TriggerVortexPull)
+            {
+                PullEnemiesToward(center,plan.PullRadius,plan.PullForce,enemyLayer);
+            }
+            if(plan.TriggerAftershock&&Application.isPlaying)
+            {
+                SoulGemDelayedEffectRunner.ScheduleAftershock(owner,data,center,enemyLayer,plan.AftershockDelay,plan.AftershockRadius,
+                    data.Damage*plan.AftershockDamageScale,data.WeaponColor);
+            }
+            if(plan.TriggerLingeringEmber&&Application.isPlaying)
+            {
+                SoulGemDelayedEffectRunner.ScheduleLingeringEmber(owner,center,enemyLayer,plan.EmberDuration,plan.EmberRadius,
+                    Mathf.Clamp(data.Damage*plan.EmberDpsScale,2f,14f),StatusEffectReceiver.BurnColor);
+            }
+        }
+
+        private static void PullEnemiesToward(Vector3 center,float radius,float pullForce,LayerMask enemyLayer)
+        {
+            int overlap=Physics.OverlapSphereNonAlloc(center+Vector3.up*.5f,radius,PullOverlapBuffer,enemyLayer,QueryTriggerInteraction.Ignore);
+            var pulled=new HashSet<EnemyBase>();
+            int count=0;
+            for(int i=0;i<overlap&&count<MaximumAreaTargets;i++)
+            {
+                Collider col=PullOverlapBuffer[i];
+                if(col==null)continue;
+                EnemyBase enemy=col.GetComponentInParent<EnemyBase>();
+                if(enemy==null||enemy.IsDead||enemy.IsCharmed||!pulled.Add(enemy))continue;
+                Vector3 toCenter=center-enemy.transform.position;
+                toCenter.y=0f;
+                if(toCenter.magnitude<0.65f)continue;
+                WeaponTactics.TryDisplace(enemy,toCenter,Mathf.Min(pullForce,toCenter.magnitude-0.5f));
+                count++;
+            }
         }
 
         private static float ClipTravel(Vector3 origin,Vector3 direction,float distance)
