@@ -6,6 +6,7 @@ using LightSouls.Combat.Juice;
 using LightSouls.Combat.UI;
 using LightSouls.Combat.Effects;
 using LightSouls.Combat.Bosses;
+using LightSouls.Combat.Director;
 using LightSouls.Common;
 using LightSouls.Common.Localization;
 using LightSouls.Game.Gameplay;
@@ -107,6 +108,7 @@ namespace LightSouls.Game
         private GameObject exitPortalVisual;
         private RunPactRuntimeApplier pactApplier;
         private DynamicRoomObjectiveController objectiveController;
+        private AscensionTowerController ascensionController;
         private int dungeonSeedForObjectives;
         private int clearedNormalRoomIndex;
         private GameObject emberPortalVisual;
@@ -121,6 +123,7 @@ namespace LightSouls.Game
         public DepthCurseId PendingAbyssCurse => pendingAbyssCurse;
         public RunPactRuntimeApplier PactApplier => pactApplier;
         public DynamicRoomObjectiveController ObjectiveController => objectiveController;
+        public AscensionTowerController AscensionController => ascensionController;
         public float ReturnToShopChance
         {
             get => returnToShopChance;
@@ -193,6 +196,30 @@ namespace LightSouls.Game
             return objectiveController;
         }
 
+        private AscensionTowerController EnsureAscensionController()
+        {
+            if (ascensionController == null)
+            {
+                ascensionController = GetComponent<AscensionTowerController>();
+            }
+            if (ascensionController == null)
+            {
+                ascensionController = gameObject.AddComponent<AscensionTowerController>();
+            }
+            return ascensionController;
+        }
+
+        public void StartAscensionRun(int seed = 0)
+        {
+            int chosenSeed = seed != 0 ? seed : UnityEngine.Random.Range(1, int.MaxValue);
+            AscensionRunState.StartRun(chosenSeed, startingFloor: 1);
+            RunState.SetPortalArrivalMessage(string.Format(
+                LocalizationService.Get("ascension.floor_banner", "Tháp Vô Tận · Tầng {0} (Heat {1})"),
+                AscensionRunState.CurrentFloor,
+                AscensionRunState.TotalHeat));
+            SceneLoader.LoadGame();
+        }
+
         private void Awake()
         {
             if (dungeonGenerator == null || playerPrefab == null || enemySpawner == null)
@@ -217,6 +244,7 @@ namespace LightSouls.Game
             }
             EnsurePactApplier();
             EnsureObjectiveController();
+            EnsureAscensionController();
             CombatImpactFeedback.Impact += HandleCombatImpact;
         }
 
@@ -224,6 +252,11 @@ namespace LightSouls.Game
         {
             CombatImpactFeedback.Impact -= HandleCombatImpact;
             roomDirectorBridges.Clear();
+            if (ascensionController != null)
+            {
+                ascensionController.ClearRoomEffects();
+                ascensionController.ClearDualBosses();
+            }
 
             if (dungeonGenerator != null)
             {
@@ -726,6 +759,7 @@ namespace LightSouls.Game
 
             EnsurePactApplier().Bind(player);
             EnsureObjectiveController();
+            PlayerHabitProfiler.RunInstance.BindPlayer(player);
         }
 
         private void HandleRoomEnteredCombat(RoomModule room)
@@ -760,7 +794,72 @@ namespace LightSouls.Game
 
             if(room.RoomType==RoomType.Exit)
             {
-                if(!enemySpawner.SpawnBoss(room.GetCurrentWorldBounds(),room.transform.position.y,player))
+                Bounds roomBounds = room.GetCurrentWorldBounds();
+                float floorY = room.transform.position.y;
+                int effectiveDepth = AscensionRunState.IsActive ? AscensionRunState.CurrentFloor : RunState.DungeonsEntered;
+                BossAdaptationSpec adaptation = BossAdaptationSelector.Select(
+                    PlayerHabitProfiler.RunInstance.CaptureSnapshot(Time.time),
+                    effectiveDepth,
+                    AscensionRunState.IsActive);
+
+                RoomCombatDirectorBridge exitBridge = null;
+                roomDirectorBridges.TryGetValue(room, out exitBridge);
+                BossArenaDressing dressing = room.GetComponent<BossArenaDressing>();
+
+                if (AscensionRunState.IsCurrentFloorDualBoss)
+                {
+                    CombatDirector dualDirector = exitBridge != null ? exitBridge.Director : null;
+                    if (dualDirector == null)
+                    {
+                        dualDirector = room.GetComponent<CombatDirector>();
+                        if (dualDirector == null) dualDirector = room.gameObject.AddComponent<CombatDirector>();
+                    }
+                    if (EnsureAscensionController().TrySpawnDualBoss(
+                            enemySpawner, roomBounds, floorY, player, dualDirector, HandleDualBossWaveDefeated))
+                    {
+                        IReadOnlyList<BossEnemy> duals = ascensionController.ActiveDualBosses;
+                        if (duals.Count > 0)
+                        {
+                            currentBossKind = duals[0].Kind;
+                            if (dressing != null)
+                            {
+                                dressing.Apply(duals[0].Definition);
+                                dressing.PrepareDestructibleProps(roomBounds, floorY, duals[0], player);
+                                for (int i = 1; i < duals.Count; i++)
+                                {
+                                    dressing.BindBoss(duals[i]);
+                                }
+                            }
+                            if (cameraFollow != null) cameraFollow.SetBossFocus(duals[0]);
+                        }
+                        if (adaptation != null)
+                        {
+                            for (int i = 0; i < duals.Count; i++)
+                            {
+                                duals[i].ApplyAdaptation(adaptation);
+                            }
+                        }
+                        CombatToast.Show(string.Format(
+                            LocalizationService.Get("ascension.dual_boss.toast", "SONG THỦ VỆ XUẤT HIỆN! (Tầng {0})"),
+                            AscensionRunState.CurrentFloor));
+                    }
+                    else
+                    {
+                        Debug.LogError("[GameBootstrap] Dual-boss spawn failed. Falling back to single boss.");
+                        if (enemySpawner.SpawnBoss(roomBounds, floorY, player))
+                        {
+                            currentBossKind = enemySpawner.ActiveBoss.Kind;
+                            if (adaptation != null) enemySpawner.ActiveBoss.ApplyAdaptation(adaptation);
+                            if (dressing != null)
+                            {
+                                dressing.Apply(enemySpawner.ActiveBoss.Definition);
+                                dressing.PrepareDestructibleProps(roomBounds, floorY, enemySpawner.ActiveBoss, player);
+                            }
+                            if (cameraFollow != null) cameraFollow.SetBossFocus(enemySpawner.ActiveBoss);
+                        }
+                    }
+                }
+                else if(!enemySpawner.SpawnBoss(roomBounds,floorY,player))
                 {
                     Debug.LogError("[GameBootstrap] Boss roster is missing. Falling back to a normal encounter to keep the dungeon playable.");
                     enemySpawner.SpawnWave(room.EnemySpawnPoints);
@@ -768,22 +867,64 @@ namespace LightSouls.Game
                 else
                 {
                     currentBossKind=enemySpawner.ActiveBoss.Kind;
-                    room.GetComponent<BossArenaDressing>()?.Apply(enemySpawner.ActiveBoss.Definition);
+                    if (adaptation != null)
+                    {
+                        enemySpawner.ActiveBoss.ApplyAdaptation(adaptation);
+                    }
+                    if (dressing != null)
+                    {
+                        dressing.Apply(enemySpawner.ActiveBoss.Definition);
+                        dressing.PrepareDestructibleProps(roomBounds, floorY, enemySpawner.ActiveBoss, player);
+                    }
                     if(cameraFollow!=null)cameraFollow.SetBossFocus(enemySpawner.ActiveBoss);
                 }
                 List<EnemyBase> bossRoomEnemies = CollectEnemiesInRoom(room);
                 EnsurePactApplier().RegisterRoomEnemies(bossRoomEnemies);
+                if (AscensionRunState.IsActive && !AscensionRunState.IsCurrentFloorDualBoss)
+                {
+                    EnsureAscensionController().ApplyActiveMutatorsToEnemies(bossRoomEnemies);
+                }
             }
             else
             {
                 enemySpawner.SpawnWave(room.EnemySpawnPoints);
                 List<EnemyBase> spawned = CollectEnemiesInRoom(room);
                 EnsurePactApplier().RegisterRoomEnemies(spawned);
+                if (AscensionRunState.IsActive)
+                {
+                    EnsureAscensionController().ApplyActiveMutatorsToEnemies(spawned);
+                    EnsureAscensionController().ApplyActiveMutatorsToRoomHazards(room);
+                }
                 if (isNormalCombat)
                 {
                     EnsureObjectiveController().AttachEnemies(spawned);
                 }
             }
+        }
+
+        private void HandleDualBossWaveDefeated()
+        {
+            if (roomInCombat == null) return;
+            HandleWaveDefeated();
+        }
+
+        private void HandleAscensionMutatorPicked(AscensionMutatorId picked)
+        {
+            if (isFinished) return;
+            isFinished = true;
+            AscensionMutatorDefinition def = AscensionMutatorCatalog.Get(picked);
+            AscensionRunState.TryAddMutator(picked, def.HeatValue, def.MaxStacks);
+            AscensionRunState.AdvanceFloor();
+            if (player != null)
+            {
+                player.SetInputActive(false);
+                RunState.CarryHealthToNextDungeon(player.CurrentHealth / Mathf.Max(1f, player.MaxHealth));
+            }
+            RunState.SetPortalArrivalMessage(string.Format(
+                LocalizationService.Get("ascension.floor_banner", "Tháp Vô Tận · Tầng {0} (Heat {1})"),
+                AscensionRunState.CurrentFloor,
+                AscensionRunState.TotalHeat));
+            SceneLoader.LoadGame();
         }
 
         private void HandleWaveDefeated()
@@ -798,6 +939,10 @@ namespace LightSouls.Game
             var defeatedBoss=currentBossKind;currentBossKind=null;
             EnsureObjectiveController().CompleteRoomClear();
             EnsurePactApplier().ClearRoomEnemies();
+            if (ascensionController != null)
+            {
+                ascensionController.ClearRoomEffects();
+            }
             if(room.RoomType==RoomType.Exit && cameraFollow!=null)cameraFollow.SetBossFocus(null);
             if (player != null)
             {
@@ -817,12 +962,32 @@ namespace LightSouls.Game
             float floorY = room.transform.position.y;
             int materialDrops=CraftingLootDrops.SpawnInRoom(craftingCatalog,roomBounds,floorY,
                 dropAnchor,defeatedBoss,RunState.SelectedDungeonId,portal,exitReachRadius+1.2f);
-            if (RunPactState.MaterialRewardMultiplier > 1)
+            int extraRolls = (RunPactState.MaterialRewardMultiplier > 1 ? 1 : 0) +
+                             (AscensionRunState.IsActive ? AscensionRunState.ExtraMaterialRollCount : 0);
+            for (int r = 0; r < extraRolls; r++)
             {
                 materialDrops += CraftingLootDrops.SpawnInRoom(craftingCatalog, roomBounds, floorY,
                     dropAnchor, defeatedBoss, RunState.SelectedDungeonId, portal, exitReachRadius + 1.2f);
             }
-            if (room.RoomType == RoomType.Exit) OpenMysteryPortal(materialDrops>0);
+            if (AscensionRunState.IsActive)
+            {
+                int baseScore = room.RoomType == RoomType.Exit
+                    ? AscensionTowerController.BaseFloorClearScore * (AscensionRunState.IsCurrentFloorDualBoss ? 2 : 1)
+                    : 60;
+                AscensionRunState.AddScore(baseScore);
+            }
+            if (room.RoomType == RoomType.Exit)
+            {
+                if (AscensionRunState.IsActive)
+                {
+                    exitPortalOpen = true;
+                    EnsureAscensionController().OpenBetweenFloorDraft(HandleAscensionMutatorPicked, EnterEmberReturnPortal);
+                }
+                else
+                {
+                    OpenMysteryPortal(materialDrops>0);
+                }
+            }
             else if(materialDrops>0)CombatToast.Show("Nguyên liệu chế tạo đã rơi ra!");
 
             bool isNormalCombat = room.RoomType != RoomType.Exit && room.RoomType != RoomType.Start &&
@@ -906,6 +1071,11 @@ namespace LightSouls.Game
             }
             if (dungeonShop != null && dungeonShop.IsOpen) dungeonShop.Close();
             if (arrivalBanner != null) arrivalBanner.gameObject.SetActive(false);
+            if (ascensionController != null)
+            {
+                ascensionController.ClearRoomEffects();
+                ascensionController.ClearDualBosses();
+            }
 
             if (player != null)
             {
@@ -1136,6 +1306,11 @@ namespace LightSouls.Game
 
             if (roomInCombat != null && roomInCombat != destination)
             {
+                if (ascensionController != null)
+                {
+                    ascensionController.ClearRoomEffects();
+                    ascensionController.ClearDualBosses();
+                }
                 enemySpawner.ClearEnemies();
                 if (cameraFollow != null) cameraFollow.SetBossFocus(null);
                 roomInCombat.LifecycleController?.InitializeLifecycle();
